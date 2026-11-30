@@ -14,6 +14,12 @@ const state = {
   prevOiTotal: null,
   oiHistory: [],    // [{ ts, price, oiUsd }]
   cvdHistory: [],   // Rolling samples: [{ ts, price, m5Fut, m5Spot, m1Fut, m1Spot, f15, s15, f1h, s1h, f4h, s4h, fSw, sSw, takerBuyPct, sfState, f15PerMin, swingKey }]
+  wallTracker: {    // Adaptive per-symbol orderbook wall state
+    levels: {},     // key -> { side: 'BID'|'ASK', price, usd, prevUsd, peakUsd, firstSeenTs, lastSeenTs, cycles, status }
+    lastTs: 0,
+    lastAlertKey: '',
+    lastAlertTs: 0
+  },
   prevSwingLeg: null, // Last completed swing leg before current anchor
   activeSwingMeta: null, // { key, type, price, startTs }
   shadowState: {
@@ -160,6 +166,317 @@ function computeAdaptiveThresholds(klines15m, fut5m, fut1m, currentPrice, sessio
   };
 }
 
+// --- Order Book Liquidity Walls Fetcher & Adaptive Tracker ---
+function getWallBucketStep(price) {
+  if (!price || price <= 0) return 10;
+  if (price >= 50000) return 50;
+  if (price >= 10000) return 20;
+  if (price >= 1000) return 5;
+  if (price >= 100) return 0.5;
+  if (price >= 10) return 0.05;
+  if (price >= 1) return 0.01;
+  return 0.0005;
+}
+
+function aggregateBookSide(levels, side, currentPrice, bucketStep, minPct, maxPct) {
+  const buckets = new Map();
+  if (!Array.isArray(levels)) return buckets;
+
+  for (const row of levels) {
+    const px = parseFloat(row?.[0]);
+    const qty = parseFloat(row?.[1]);
+    if (!px || !qty || px <= 0 || qty <= 0 || currentPrice <= 0) continue;
+
+    const distPct = Math.abs(px - currentPrice) / currentPrice;
+    if (distPct < minPct || distPct > maxPct) continue;
+    if (side === 'BID' && px >= currentPrice) continue;
+    if (side === 'ASK' && px <= currentPrice) continue;
+
+    const bPrice = Math.round(px / bucketStep) * bucketStep;
+    const usd = px * qty;
+    buckets.set(bPrice, (buckets.get(bPrice) || 0) + usd);
+  }
+  return buckets;
+}
+
+async function fetchOrderBookWalls(sym, currentPrice, sessionCtx) {
+  if (!currentPrice || currentPrice <= 0) return null;
+  const sc = sessionCtx?.flowScale ?? 1;
+  const bucketStep = getWallBucketStep(currentPrice);
+  const minPct = 0.0003;
+  const maxPct = 0.030; // ±3% around price
+
+  try {
+    const [bnFutRes, bnSpotRes, bbFutRes] = await Promise.allSettled([
+      fetch(`https://fapi.binance.com/fapi/v1/depth?symbol=${sym}&limit=1000`),
+      fetch(`https://api.binance.com/api/v3/depth?symbol=${sym}&limit=1000`),
+      fetch(`https://api.bybit.com/v5/market/orderbook?category=linear&symbol=${sym}&limit=200`)
+    ]);
+
+    const mergedBids = new Map();
+    const mergedAsks = new Map();
+
+    const addMap = (target, srcMap) => {
+      for (const [k, v] of srcMap.entries()) {
+        target.set(k, (target.get(k) || 0) + v);
+      }
+    };
+
+    if (bnFutRes.status === 'fulfilled' && bnFutRes.value.ok) {
+      const d = await bnFutRes.value.json();
+      addMap(mergedBids, aggregateBookSide(d?.bids, 'BID', currentPrice, bucketStep, minPct, maxPct));
+      addMap(mergedAsks, aggregateBookSide(d?.asks, 'ASK', currentPrice, bucketStep, minPct, maxPct));
+    }
+
+    if (bnSpotRes.status === 'fulfilled' && bnSpotRes.value.ok) {
+      const d = await bnSpotRes.value.json();
+      addMap(mergedBids, aggregateBookSide(d?.bids, 'BID', currentPrice, bucketStep, minPct, maxPct));
+      addMap(mergedAsks, aggregateBookSide(d?.asks, 'ASK', currentPrice, bucketStep, minPct, maxPct));
+    }
+
+    if (bbFutRes.status === 'fulfilled' && bbFutRes.value.ok) {
+      const d = await bbFutRes.value.json();
+      const bList = d?.result?.b;
+      const aList = d?.result?.a;
+      addMap(mergedBids, aggregateBookSide(bList, 'BID', currentPrice, bucketStep, minPct, maxPct));
+      addMap(mergedAsks, aggregateBookSide(aList, 'ASK', currentPrice, bucketStep, minPct, maxPct));
+    }
+
+    if (!mergedBids.size && !mergedAsks.size) return null;
+
+    // Adaptive threshold scaled by price tier and market session liquidity
+    const tierBase = currentPrice >= 20000 ? 1500000 : (currentPrice >= 500 ? 350000 : 120000);
+    const minWallUsd = Math.max(50000, tierBase * (0.65 + 0.35 * sc));
+
+    const toSortedWalls = (map, side) => {
+      const arr = [];
+      for (const [price, usd] of map.entries()) {
+        if (usd >= minWallUsd) {
+          const distPct = ((price - currentPrice) / currentPrice) * 100;
+          arr.push({ side, price, usd, distPct });
+        }
+      }
+      return arr.sort((a, b) => side === 'BID' ? b.price - a.price : a.price - b.price);
+    };
+
+    return {
+      bids: toSortedWalls(mergedBids, 'BID'),
+      asks: toSortedWalls(mergedAsks, 'ASK'),
+      minWallUsd,
+      bucketStep
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+function analyzeAdaptiveOrderBookWalls(nowTs, rawBook, currentPrice, m5Snap, rollingStats, sessionCtx, thresholds) {
+  const tr = state.wallTracker;
+  const sc = sessionCtx?.flowScale ?? 1;
+  const priceBandTol = Math.max(getWallBucketStep(currentPrice) * 1.2, currentPrice * 0.0008);
+
+  if (!rawBook) {
+    const existing = Object.values(tr.levels || {}).filter(x => x.status !== 'VANISHED');
+    const bids = existing.filter(x => x.side === 'BID').sort((a, b) => b.price - a.price);
+    const asks = existing.filter(x => x.side === 'ASK').sort((a, b) => a.price - b.price);
+    return {
+      available: bids.length > 0 || asks.length > 0,
+      bids,
+      asks,
+      nearestBid: bids[0] || null,
+      nearestAsk: asks[0] || null,
+      strongestBid: [...bids].sort((a, b) => b.usd - a.usd)[0] || null,
+      strongestAsk: [...asks].sort((a, b) => b.usd - a.usd)[0] || null,
+      wallScoreAdj: 0,
+      wallSummaryTag: 'Walls: Αναμονή βιβλίου',
+      wallDetail: ''
+    };
+  }
+
+  const dtSec = tr.lastTs > 0 ? Math.max(1, (nowTs - tr.lastTs) / 1000) : 45;
+  const observedKeys = new Set();
+  const nextLevels = { ...tr.levels };
+
+  const findMatchingKey = (side, price) => {
+    for (const [k, item] of Object.entries(nextLevels)) {
+      if (item.side === side && Math.abs(item.price - price) <= priceBandTol) {
+        return k;
+      }
+    }
+    return null;
+  };
+
+  const ingestSide = (walls, side) => {
+    for (const w of walls) {
+      const matchedKey = findMatchingKey(side, w.price);
+      const key = matchedKey || `${side}_${Math.round(w.price * 1000)}`;
+      observedKeys.add(key);
+
+      const prev = nextLevels[key];
+      if (!prev) {
+        nextLevels[key] = {
+          key,
+          side,
+          price: w.price,
+          usd: w.usd,
+          prevUsd: w.usd,
+          peakUsd: w.usd,
+          firstSeenTs: nowTs,
+          lastSeenTs: nowTs,
+          cycles: 1,
+          status: 'NEW_WALL',
+          changeRatio: 0
+        };
+      } else {
+        const ratio = prev.usd > 0 ? (w.usd - prev.usd) / prev.usd : 0;
+        const nearPrice = Math.abs(currentPrice - w.price) / Math.max(currentPrice, 1) <= (thresholds?.nearZonePct ?? 0.0035) * 1.4;
+        const flowSupporting = side === 'BID'
+          ? (m5Snap.isAbsorption || m5Snap.fut > 0 || rollingStats.deceleratingDown)
+          : (m5Snap.isAbsorption || m5Snap.fut < 0 || rollingStats.f15PerMin < 0);
+
+        let status = 'HELD';
+        if (ratio >= 0.15) {
+          status = 'REINFORCED';
+        } else if (ratio <= -0.20 && nearPrice && flowSupporting) {
+          status = 'ABSORBING';
+        } else if (ratio <= -0.22) {
+          status = 'EATING';
+        } else if (prev.cycles >= 3 && Math.abs(ratio) < 0.12) {
+          status = 'HELD';
+        }
+
+        nextLevels[key] = {
+          ...prev,
+          price: w.price,
+          prevUsd: prev.usd,
+          usd: w.usd,
+          peakUsd: Math.max(prev.peakUsd || w.usd, w.usd),
+          lastSeenTs: nowTs,
+          cycles: prev.cycles + 1,
+          status,
+          changeRatio: ratio
+        };
+      }
+    }
+  };
+
+  ingestSide(rawBook.bids, 'BID');
+  ingestSide(rawBook.asks, 'ASK');
+
+  // Detect pulled/vanished walls or expire stale ones
+  const alertCandidates = [];
+  for (const [key, item] of Object.entries(nextLevels)) {
+    const ageSec = (nowTs - item.lastSeenTs) / 1000;
+    if (!observedKeys.has(key)) {
+      const distPct = Math.abs(item.price - currentPrice) / Math.max(currentPrice, 1);
+      const wasSignificant = (item.peakUsd || item.usd) >= rawBook.minWallUsd * 1.35 && item.cycles >= 2;
+
+      if (wasSignificant && distPct <= 0.015 && ageSec <= 120) {
+        item.status = 'PULLED';
+        item.usd = 0;
+        item.changeRatio = -1;
+        if (item.side === 'BID' && item.price < currentPrice) {
+          alertCandidates.push({
+            key: `PULLED_BID_${Math.round(item.price)}`,
+            title: 'WALLS · ΑΠΟΣΥΡΣΗ BID ΤΟΙΧΟΥ',
+            body: `Αποσύρθηκε/άδειασε τοίχος στήριξης ${fmtUsd(item.peakUsd)} κοντά στα $${fmtPrice(item.price)} (μετά από ${item.cycles} κύκλους). Προσοχή σε κενό στήριξης.`
+          });
+        } else if (item.side === 'ASK' && item.price > currentPrice) {
+          alertCandidates.push({
+            key: `PULLED_ASK_${Math.round(item.price)}`,
+            title: 'WALLS · ΑΠΟΣΥΡΣΗ ASK ΤΟΙΧΟΥ',
+            body: `Αποσύρθηκε τοίχος αντίστασης ${fmtUsd(item.peakUsd)} στα $${fmtPrice(item.price)} — πιθανός καθαρότερος ανοδικός διάδρομος.`
+          });
+        }
+      }
+
+      if (ageSec > 180) {
+        delete nextLevels[key];
+      }
+    } else if (item.status === 'ABSORBING' && (item.peakUsd || item.usd) >= rawBook.minWallUsd * 1.5 && item.cycles >= 2) {
+      alertCandidates.push({
+        key: `ABSORB_${item.side}_${Math.round(item.price)}`,
+        title: `WALLS · ΑΠΟΡΡΟΦΗΣΗ ΣΕ ${item.side} ΤΟΙΧΟ`,
+        body: `Ο τοίχος ${item.side} στα $${fmtPrice(item.price)} (${fmtUsd(item.usd)} / peak ${fmtUsd(item.peakUsd)}) απορροφά ροή (${m5Snap.qualityTag} · 5m ${fmtUsd(m5Snap.fut)}).`
+      });
+    }
+  }
+
+  tr.levels = nextLevels;
+  tr.lastTs = nowTs;
+
+  // Emit at most one adaptive wall alert per cooldown window
+  if (alertCandidates.length && (nowTs - tr.lastAlertTs) >= 50000) {
+    const chosen = alertCandidates[0];
+    if (chosen.key !== tr.lastAlertKey) {
+      tr.lastAlertKey = chosen.key;
+      tr.lastAlertTs = nowTs;
+      pushEvent(chosen.title, chosen.body);
+    }
+  }
+
+  const activeList = Object.values(tr.levels).filter(x => x.status !== 'PULLED' && x.usd > 0);
+  const bids = activeList
+    .filter(x => x.side === 'BID' && x.price < currentPrice)
+    .map(x => ({ ...x, distPct: ((x.price - currentPrice) / currentPrice) * 100 }))
+    .sort((a, b) => b.price - a.price);
+
+  const asks = activeList
+    .filter(x => x.side === 'ASK' && x.price > currentPrice)
+    .map(x => ({ ...x, distPct: ((x.price - currentPrice) / currentPrice) * 100 }))
+    .sort((a, b) => a.price - b.price);
+
+  const nearestBid = bids[0] || null;
+  const nearestAsk = asks[0] || null;
+  const strongestBid = [...bids].sort((a, b) => b.usd - a.usd)[0] || null;
+  const strongestAsk = [...asks].sort((a, b) => b.usd - a.usd)[0] || null;
+
+  const totalBidUsd = bids.reduce((acc, b) => acc + b.usd, 0);
+  const totalAskUsd = asks.reduce((acc, a) => acc + a.usd, 0);
+  const wallImbalance = (totalBidUsd + totalAskUsd) > 0
+    ? (totalBidUsd - totalAskUsd) / (totalBidUsd + totalAskUsd)
+    : 0;
+
+  let wallScoreAdj = 0;
+  if (nearestBid) {
+    const nearDist = Math.abs(nearestBid.distPct) / 100;
+    if (nearDist <= (thresholds?.nearZonePct ?? 0.0035) * 1.3) {
+      if (nearestBid.status === 'ABSORBING' || nearestBid.status === 'REINFORCED') wallScoreAdj += 7;
+      else if (nearestBid.status === 'EATING') wallScoreAdj -= 5;
+    }
+  }
+  if (nearestAsk) {
+    const askDist = Math.abs(nearestAsk.distPct) / 100;
+    if (askDist <= (thresholds?.nearZonePct ?? 0.0035) * 1.4 && (nearestAsk.status === 'HELD' || nearestAsk.status === 'REINFORCED')) {
+      wallScoreAdj -= 6;
+    }
+  }
+  wallScoreAdj = Math.max(-12, Math.min(12, Math.round(wallScoreAdj + wallImbalance * 6 * sc)));
+
+  const bidTag = strongestBid
+    ? `Bid $${fmtPrice(strongestBid.price)} (${fmtUsd(strongestBid.usd)}·${strongestBid.status})`
+    : 'Bid --';
+  const askTag = strongestAsk
+    ? `Ask $${fmtPrice(strongestAsk.price)} (${fmtUsd(strongestAsk.usd)}·${strongestAsk.status})`
+    : 'Ask --';
+
+  return {
+    available: bids.length > 0 || asks.length > 0,
+    bids,
+    asks,
+    nearestBid,
+    nearestAsk,
+    strongestBid,
+    strongestAsk,
+    totalBidUsd,
+    totalAskUsd,
+    wallImbalance,
+    wallScoreAdj,
+    wallSummaryTag: `${bidTag} | ${askTag}`,
+    wallDetail: `Adaptive Walls (±3%, thr ${fmtUsd(rawBook.minWallUsd)}): ${bidTag} · ${askTag} · Imb ${(wallImbalance * 100).toFixed(0)}% (dt ${dtSec.toFixed(0)}s).`
+  };
+}
+
 // --- Persistent Mobile-Safe Memory (localStorage per symbol) ---
 function getStorageKey(sym) {
   return `${STORAGE_PREFIX}${sym}`;
@@ -175,6 +492,12 @@ function saveSymbolMemory(sym) {
       prevOiTotal: state.prevOiTotal,
       oiHistory: state.oiHistory.slice(-24),
       cvdHistory: state.cvdHistory.slice(-24),
+      wallTracker: {
+        levels: state.wallTracker?.levels || {},
+        lastTs: state.wallTracker?.lastTs || 0,
+        lastAlertKey: state.wallTracker?.lastAlertKey || '',
+        lastAlertTs: state.wallTracker?.lastAlertTs || 0
+      },
       prevSwingLeg: state.prevSwingLeg,
       activeSwingMeta: state.activeSwingMeta,
       shadowState: state.shadowState,
@@ -197,6 +520,12 @@ function loadSymbolMemory(sym) {
   state.prevOiTotal = null;
   state.oiHistory = [];
   state.cvdHistory = [];
+  state.wallTracker = {
+    levels: {},
+    lastTs: 0,
+    lastAlertKey: '',
+    lastAlertTs: 0
+  };
   state.prevSwingLeg = null;
   state.activeSwingMeta = null;
   state.shadowState = {
@@ -230,6 +559,14 @@ function loadSymbolMemory(sym) {
     state.cvdHistory = Array.isArray(data.cvdHistory)
       ? data.cvdHistory.filter(item => item && (now - item.ts) <= 2 * 3600 * 1000)
       : [];
+    if (data.wallTracker && typeof data.wallTracker === 'object') {
+      state.wallTracker = {
+        levels: data.wallTracker.levels || {},
+        lastTs: data.wallTracker.lastTs || 0,
+        lastAlertKey: data.wallTracker.lastAlertKey || '',
+        lastAlertTs: data.wallTracker.lastAlertTs || 0
+      };
+    }
     state.prevSwingLeg = data.prevSwingLeg ?? null;
     state.activeSwingMeta = data.activeSwingMeta ?? null;
     if (data.shadowState) {
@@ -368,14 +705,14 @@ function analyze1mMicroStructure(fut1m, spot1m, currentPrice) {
     hi15m,
     lo15m,
     microTag: `1m(5λ): ${fmtUsd(fLast5.delta)}`,
-    microAdj: 0, // Never uses 1m candle as an entry trigger
+    microAdj: 0,
     isMicroBounce: false,
     isMicroRejectionUp: false,
     isMicroRejectionDown: false
   };
 }
 
-function evaluateMacroMicroEntry(currentPrice, struct, swingMap, snapNow, m5Snap, sfAlign, shadowInfo, liqInfo, rollingStats, thresholds) {
+function evaluateMacroMicroEntry(currentPrice, struct, swingMap, snapNow, m5Snap, sfAlign, shadowInfo, liqInfo, rollingStats, thresholds, wallInfo = null) {
   const f15 = snapNow['15m']?.fut ?? 0;
   const s15 = snapNow['15m']?.spot ?? 0;
   const f1h = snapNow['1h']?.fut ?? 0;
@@ -388,7 +725,6 @@ function evaluateMacroMicroEntry(currentPrice, struct, swingMap, snapNow, m5Snap
   const f15Th = thresholds?.m15FlowThresh ?? 150000;
   const rateTh = thresholds?.ratePerMinThresh ?? 50000;
 
-  // Adaptive minimum move required so small noise/oscillations aren't treated as worthy targets
   const minReversionMovePct = Math.max(0.0032, (thresholds?.atr15Pct ?? 0.003) * 0.90);
 
   const corridorMid = (swingMap.lastHigh + swingMap.lastLow) / 2;
@@ -397,12 +733,24 @@ function evaluateMacroMicroEntry(currentPrice, struct, swingMap, snapNow, m5Snap
     .sort((a, b) => a - b);
   const meanTargetUp = candidateUps[0] ?? Math.max(struct.softPivot, corridorMid, swingMap.lastHigh);
 
+  // Check if a heavy ASK wall blocks the path before meanTargetUp
+  const blockingAsk = wallInfo?.asks?.find(
+    a => a.price > currentPrice * (1 + minReversionMovePct * 0.6) &&
+         a.price < meanTargetUp * 1.002 &&
+         (a.status === 'HELD' || a.status === 'REINFORCED') &&
+         a.usd >= (wallInfo.strongestAsk?.usd || 0) * 0.55
+  ) || null;
+
+  const effectiveTargetUp = blockingAsk
+    ? Math.max(currentPrice * (1 + minReversionMovePct * 0.5), blockingAsk.price * 0.9985)
+    : meanTargetUp;
+
   const candidateDowns = [struct.softPivot, corridorMid, swingMap.lastLow, struct.demandTop]
     .filter(lvl => lvl < currentPrice * (1 - minReversionMovePct))
     .sort((a, b) => b - a);
   const meanTargetDown = candidateDowns[0] ?? Math.min(struct.softPivot, corridorMid, swingMap.lastLow);
 
-  const upRewardPct = ((meanTargetUp - currentPrice) / Math.max(currentPrice, 1)) * 100;
+  const upRewardPct = ((effectiveTargetUp - currentPrice) / Math.max(currentPrice, 1)) * 100;
   const downRewardPct = ((currentPrice - meanTargetDown) / Math.max(currentPrice, 1)) * 100;
 
   let macroDir = 0;
@@ -423,13 +771,25 @@ function evaluateMacroMicroEntry(currentPrice, struct, swingMap, snapNow, m5Snap
 
   const posPct = Math.round(swingMap.posInCorridor * 100);
   const corridorLabel = `15m: ${swingMap.lowTrend} $${fmtPrice(swingMap.lastLow)} ↔ ${swingMap.highTrend} $${fmtPrice(swingMap.lastHigh)} (${posPct}%)`;
-  const m5Label = `5m Micro: ${fmtUsd(m5Snap.fut)} [${m5Snap.qualityTag}] · Spot 15m ${fmtUsd(s15)}`;
+  const m5Label = `5m Micro: ${fmtUsd(m5Snap.fut)} [${m5Snap.qualityTag}] · Spot 15m ${fmtUsd(s15)}${wallInfo?.available ? ` · ${wallInfo.wallSummaryTag}` : ''}`;
 
   const highCorridorThresh = Math.max(0.65, Math.min(0.85, 0.75 - thresholds.atr15Pct * 4));
   const lowCorridorThresh = Math.min(0.35, Math.max(0.15, 0.25 + thresholds.atr15Pct * 4));
 
+  const bidAbsorbingNear = Boolean(
+    wallInfo?.nearestBid &&
+    Math.abs(wallInfo.nearestBid.distPct) / 100 <= thresholds.nearZonePct * 1.5 &&
+    (wallInfo.nearestBid.status === 'ABSORBING' || wallInfo.nearestBid.status === 'REINFORCED')
+  );
+  const bidPulledNear = Boolean(
+    wallInfo?.nearestBid &&
+    Math.abs(wallInfo.nearestBid.distPct) / 100 <= thresholds.nearZonePct * 1.2 &&
+    wallInfo.nearestBid.status === 'EATING'
+  );
+
   const downExhaustion =
     m5Snap.isAbsorption ||
+    bidAbsorbingNear ||
     rollingStats.deceleratingDown ||
     (rollingStats.hasHistory && rollingStats.f15PerMin > rateTh * 0.5) ||
     w5Fut > m5Th * 0.45 ||
@@ -453,6 +813,9 @@ function evaluateMacroMicroEntry(currentPrice, struct, swingMap, snapNow, m5Snap
   if (!runawayBreakdown && (nearLowerEdge || swingMap.mapSignal === 'DROP_EXHAUSTION_ENTRY' || shadowInfo.shadowTag.includes('SWEEP & RECLAIM'))) {
     longScore += 45;
     if (downExhaustion) longScore += 22;
+    if (bidAbsorbingNear) longScore += 6;
+    if (bidPulledNear) longScore -= 10;
+    if (blockingAsk) longScore -= 12;
     if (w5Spot > 0 || s15 > 0 || sfAlign.code === 'SPOT_ABSORPTION') longScore += 10;
     if (macroDir > 0) longScore += 8;
     if (upRewardPct < minReversionMovePct * 100) longScore -= 18;
@@ -460,8 +823,15 @@ function evaluateMacroMicroEntry(currentPrice, struct, swingMap, snapNow, m5Snap
     if (sfAlign.isLeverageTrap) longScore -= 12;
   }
 
+  const askAbsorbingNear = Boolean(
+    wallInfo?.nearestAsk &&
+    Math.abs(wallInfo.nearestAsk.distPct) / 100 <= thresholds.nearZonePct * 1.4 &&
+    (wallInfo.nearestAsk.status === 'ABSORBING' || wallInfo.nearestAsk.status === 'HELD' || wallInfo.nearestAsk.status === 'REINFORCED')
+  );
+
   const upExhaustion =
     m5Snap.isAbsorption ||
+    askAbsorbingNear ||
     sfAlign.upperWickRejection ||
     sfAlign.isLeverageTrap ||
     shadowInfo.shadowTag.includes('SWEEP & REJECT') ||
@@ -502,12 +872,14 @@ function evaluateMacroMicroEntry(currentPrice, struct, swingMap, snapNow, m5Snap
     if (rrRatio < 0.75) {
       verdict = 'WAIT · ΜΙΚΡΟΣ ΣΤΟΧΟΣ / ΚΑΚΟ R:R';
       qualityScore = 42;
-      planText = `Υπάρχει ένδειξη εξάντλησης προς τα πάνω, αλλά ο στόχος $${fmtPrice(meanTargetUp)} (+${upRewardPct.toFixed(2)}%) είναι μικρός σε σχέση με το ρίσκο (-${riskPct.toFixed(2)}%, R:R ${rrRatio.toFixed(2)}). Δεν αξίζει βιαστική είσοδος για λίγα ticks.`;
+      const wallNote = blockingAsk ? ` (κόβει Ask wall $${fmtPrice(blockingAsk.price)} ${fmtUsd(blockingAsk.usd)})` : '';
+      planText = `Υπάρχει ένδειξη εξάντλησης προς τα πάνω, αλλά ο στόχος $${fmtPrice(effectiveTargetUp)} (+${upRewardPct.toFixed(2)}%)${wallNote} είναι μικρός σε σχέση με το ρίσκο (-${riskPct.toFixed(2)}%, R:R ${rrRatio.toFixed(2)}). Δεν αξίζει βιαστική είσοδος για λίγα ticks.`;
     } else {
       verdict = 'LONG · MEAN REVERT';
       badgeClass = 'pos';
       qualityScore = Math.max(58, Math.min(94, longScore));
-      planText = `LONG Mean-Reversion (${m5Snap.qualityTag}, 5m ${fmtUsd(m5Snap.fut)}). Στόχος $${fmtPrice(meanTargetUp)} (+${upRewardPct.toFixed(2)}%, R:R ${rrRatio.toFixed(2)}).`;
+      const wallNote = blockingAsk ? ` · Ask wall $${fmtPrice(blockingAsk.price)}` : (bidAbsorbingNear ? ` · Bid wall $${fmtPrice(wallInfo.nearestBid.price)} απορροφά` : '');
+      planText = `LONG Mean-Reversion (${m5Snap.qualityTag}, 5m ${fmtUsd(m5Snap.fut)}${wallNote}). Στόχος $${fmtPrice(effectiveTargetUp)} (+${upRewardPct.toFixed(2)}%, R:R ${rrRatio.toFixed(2)}).`;
       invalidationText = `Ακύρωση LONG αν σπάσει και μείνει κάτω από $${fmtPrice(stopLong)} (-${riskPct.toFixed(2)}%) χωρίς άμεση ανάκτηση.`;
     }
   } else if (shortScore >= minActionableScore && shortScore > longScore) {
@@ -550,8 +922,6 @@ function evaluateMacroMicroEntry(currentPrice, struct, swingMap, snapNow, m5Snap
     invalidationText
   };
 }
-
-
 
 function renderMacroMicroBox(mm) {
   const el = document.getElementById('macroMicroEntryBox');
@@ -1326,6 +1696,12 @@ function analyze5mFlowQuality(fut5m, spot5m, sessionCtx, thresholds = null) {
   };
 }
 
+function findStartIndexByTs(list, anchorTs, tsExtractor) {
+  if (!Array.isArray(list) || !list.length || !anchorTs) return null;
+  const idx = list.findIndex(k => tsExtractor(k) >= anchorTs);
+  return idx >= 0 ? idx : Math.max(0, list.length - 8);
+}
+
 function calcBybitFlowFromKlines(list, bars, startIndex = null) {
   if (!Array.isArray(list) || !list.length) return null;
   const slice = startIndex !== null
@@ -1348,443 +1724,6 @@ function calcBybitFlowFromKlines(list, bars, startIndex = null) {
     buyVol += turnover * (0.5 + bodyRatio * 0.175);
   }
   return { delta, totalVol, buyVol, count: slice.length };
-}
-
-function calcOkxFlowFromKlines(list, bars, startIndex = null) {
-  if (!Array.isArray(list) || !list.length) return null;
-  const slice = startIndex !== null
-    ? list.slice(Math.max(0, startIndex))
-    : list.slice(-bars);
-  let delta = 0;
-  let totalVol = 0;
-  let buyVol = 0;
-  for (const k of slice) {
-    const o = parseFloat(k[1]);
-    const h = parseFloat(k[2]);
-    const l = parseFloat(k[3]);
-    const c = parseFloat(k[4]);
-    const quoteVol = parseFloat(k[7]) || 0;
-    const range = Math.max(h - l, o * 0.0002);
-    const bodyRatio = Math.max(-1, Math.min(1, (c - o) / range));
-    const d = quoteVol * bodyRatio * 0.35;
-    delta += d;
-    totalVol += quoteVol;
-    buyVol += quoteVol * (0.5 + bodyRatio * 0.175);
-  }
-  return { delta, totalVol, buyVol, count: slice.length };
-}
-
-function calcCoinbaseSpotFlowFromKlines(list, bars, startIndex = null) {
-  if (!Array.isArray(list) || !list.length) return null;
-  const slice = startIndex !== null
-    ? list.slice(Math.max(0, startIndex))
-    : list.slice(-bars);
-  let delta = 0;
-  let totalVol = 0;
-  let buyVol = 0;
-  for (const k of slice) {
-    const l = parseFloat(k[1]);
-    const h = parseFloat(k[2]);
-    const o = parseFloat(k[3]);
-    const c = parseFloat(k[4]);
-    const baseVol = parseFloat(k[5]) || 0;
-    const avgPx = (o + c) / 2 || c || o || 1;
-    const quoteVol = baseVol * avgPx;
-    const range = Math.max(h - l, o * 0.0002);
-    const bodyRatio = Math.max(-1, Math.min(1, (c - o) / range));
-    const d = quoteVol * bodyRatio * 0.40;
-    delta += d;
-    totalVol += quoteVol;
-    buyVol += quoteVol * (0.5 + bodyRatio * 0.20);
-  }
-  return { delta, totalVol, buyVol, count: slice.length };
-}
-
-async function fetchCoinbaseSpotData(sym, anchorTs = null, sessionCtx = null) {
-  try {
-    const base = sym.replace('USDT', '');
-    const candidates = [`${base}-USD`, `${base}-USDT`];
-    let candles = null;
-
-    for (const productId of candidates) {
-      const res = await fetch(`https://api.exchange.coinbase.com/products/${productId}/candles?granularity=900`);
-      if (!res.ok) continue;
-      const json = await res.json();
-      if (Array.isArray(json) && json.length >= 20) {
-        candles = [...json].reverse().slice(-120);
-        break;
-      }
-    }
-
-    if (!candles) return null;
-
-    const startIdx = findStartIndexByTs(candles, anchorTs, k => parseInt(k[0], 10) * 1000);
-    const s15Flow = calcCoinbaseSpotFlowFromKlines(candles, 1);
-    const s1hFlow = calcCoinbaseSpotFlowFromKlines(candles, 4);
-    const s4hFlow = calcCoinbaseSpotFlowFromKlines(candles, 16);
-    const s1dFlow = calcCoinbaseSpotFlowFromKlines(candles, 96);
-    const sSwFlow = startIdx !== null ? calcCoinbaseSpotFlowFromKlines(candles, 0, startIdx) : null;
-
-    const baseline24 = calcCoinbaseSpotFlowFromKlines(candles, 24);
-    const avgHourlyCbVol = baseline24 && baseline24.totalVol > 0 ? (baseline24.totalVol / 6) : (s1hFlow?.totalVol || 1);
-    const relVol = avgHourlyCbVol > 0 ? (s1hFlow?.totalVol || 0) / avgHourlyCbVol : 1.0;
-
-    const baseW = sessionCtx?.cbBaseWeight ?? 1.0;
-    const activityMult = relVol >= 1.6 ? 1.30 : (relVol >= 1.1 ? 1.10 : (relVol < 0.65 ? 0.65 : 1.0));
-    const cbDynamicWeight = Math.max(0.4, Math.min(2.0, baseW * activityMult));
-
-    const w = cbDynamicWeight;
-    return {
-      snap: {
-        '15m': { fut: 0, spot: (s15Flow?.delta ?? 0) * w },
-        '1h':  { fut: 0, spot: (s1hFlow?.delta ?? 0) * w },
-        '4h':  { fut: 0, spot: (s4hFlow?.delta ?? 0) * w },
-        '1D':  { fut: 0, spot: (s1dFlow?.delta ?? 0) * w },
-        SWING: { fut: 0, spot: (sSwFlow?.delta ?? 0) * w }
-      },
-      stats: {
-        code: 'CB',
-        spot15m: s15Flow?.delta ?? 0,
-        spot1h: s1hFlow?.delta ?? 0,
-        vol1h: s1hFlow?.totalVol ?? 0,
-        buy1h: s1hFlow?.buyVol ?? 0,
-        spotVol1h: s1hFlow?.totalVol ?? 0,
-        spotBuy1h: s1hFlow?.buyVol ?? 0,
-        vol4h: s4hFlow?.totalVol ?? 0,
-        relVol,
-        cbDynamicWeight
-      }
-    };
-  } catch (e) {
-    return null;
-  }
-}
-
-function getAdaptiveWindowConfig(klines15m) {
-  const n = klines15m.length;
-  const currentPrice = parseFloat(klines15m[n - 1]?.[4] || 1);
-  const recent24 = klines15m.slice(-24);
-  const hi24 = Math.max(...recent24.map(k => parseFloat(k[2])));
-  const lo24 = Math.min(...recent24.map(k => parseFloat(k[3])));
-  const rangePct24 = currentPrice > 0 ? (hi24 - lo24) / currentPrice : 0.02;
-
-  let flips = 0;
-  let prevDir = 0;
-  for (let i = Math.max(1, n - 16); i < n; i++) {
-    const diff = parseFloat(klines15m[i][4]) - parseFloat(klines15m[i - 1][4]);
-    const dir = diff > 0 ? 1 : (diff < 0 ? -1 : 0);
-    if (dir !== 0 && prevDir !== 0 && dir !== prevDir) flips++;
-    if (dir !== 0) prevDir = dir;
-  }
-
-  let windowBars = 40;
-  let modeLabel = 'Κανονικό';
-
-  if (rangePct24 < 0.014 && flips <= 8) {
-    windowBars = 68;
-    modeLabel = 'Πλάγιο/Εύρος';
-  } else if (rangePct24 > 0.034 || flips >= 11) {
-    windowBars = 22;
-    modeLabel = 'Νευρικό/Κύματα';
-  } else {
-    const normRange = Math.max(0, Math.min(1, (0.034 - rangePct24) / 0.02));
-    windowBars = Math.round(24 + normRange * 40);
-    modeLabel = 'Δυναμικό';
-  }
-
-  windowBars = Math.max(20, Math.min(Math.min(72, n), windowBars));
-  const minSwingPct = rangePct24 > 0.032 ? 0.0045 : (rangePct24 < 0.014 ? 0.0025 : 0.0032);
-
-  return { windowBars, minSwingPct, modeLabel, rangePct24 };
-}
-
-function extractAdaptiveSwingPoints(klines15m, cfg = null) {
-  const activeCfg = cfg || getAdaptiveWindowConfig(klines15m);
-  const offset = Math.max(0, klines15m.length - activeCfg.windowBars);
-  const win = klines15m.slice(offset);
-  const m = win.length;
-  const highs = [];
-  const lows = [];
-
-  for (let i = 2; i < m - 2; i++) {
-    const h = parseFloat(win[i][2]);
-    const l = parseFloat(win[i][3]);
-    const isHigh =
-      h >= parseFloat(win[i - 1][2]) && h >= parseFloat(win[i - 2][2]) &&
-      h >= parseFloat(win[i + 1][2]) && h >= parseFloat(win[i + 2][2]);
-    const isLow =
-      l <= parseFloat(win[i - 1][3]) && l <= parseFloat(win[i - 2][3]) &&
-      l <= parseFloat(win[i + 1][3]) && l <= parseFloat(win[i + 2][3]);
-
-    const globalIdx = offset + i;
-    if (isHigh) highs.push({ type: 'HIGH', price: h, index: globalIdx, barsAgo: klines15m.length - 1 - globalIdx });
-    if (isLow) lows.push({ type: 'LOW', price: l, index: globalIdx, barsAgo: klines15m.length - 1 - globalIdx });
-  }
-
-  const filterSwings = (arr) => {
-    const res = [];
-    for (const pt of arr) {
-      if (!res.length) {
-        res.push(pt);
-        continue;
-      }
-      const prev = res[res.length - 1];
-      if (Math.abs(pt.price - prev.price) / prev.price >= activeCfg.minSwingPct) {
-        res.push(pt);
-      } else {
-        if (pt.type === 'HIGH' && pt.price > prev.price) res[res.length - 1] = pt;
-        if (pt.type === 'LOW' && pt.price < prev.price) res[res.length - 1] = pt;
-      }
-    }
-    return res;
-  };
-
-  return {
-    sigHighs: filterSwings(highs),
-    sigLows: filterSwings(lows),
-    windowStartIdx: offset,
-    cfg: activeCfg
-  };
-}
-
-function detectLatestSwingAnchor(klines15m, precomputed = null) {
-  const n = klines15m.length;
-  if (n < 8) {
-    return { type: 'INIT', price: parseFloat(klines15m[0]?.[3] || 0), index: 0, barsAgo: n };
-  }
-  const currentPrice = parseFloat(klines15m[n - 1][4]);
-  const { sigHighs, sigLows, windowStartIdx, cfg } = precomputed || extractAdaptiveSwingPoints(klines15m);
-  const combined = [...sigHighs, ...sigLows].sort((a, b) => a.index - b.index);
-
-  for (let idx = combined.length - 1; idx >= 0; idx--) {
-    const c = combined[idx];
-    const moveRatio = Math.abs(currentPrice - c.price) / Math.max(c.price, 0.0001);
-    if (moveRatio >= cfg.minSwingPct && c.barsAgo >= 2) {
-      return c;
-    }
-  }
-
-  const lookbackStart = Math.max(windowStartIdx, n - Math.max(12, Math.round(cfg.windowBars * 0.5)));
-  let bestLow = { price: Infinity, index: lookbackStart };
-  let bestHigh = { price: -Infinity, index: lookbackStart };
-  for (let i = lookbackStart; i < n; i++) {
-    const l = parseFloat(klines15m[i][3]);
-    const h = parseFloat(klines15m[i][2]);
-    if (l < bestLow.price) bestLow = { price: l, index: i };
-    if (h > bestHigh.price) bestHigh = { price: h, index: i };
-  }
-  const chosen = Math.abs(currentPrice - bestLow.price) <= Math.abs(bestHigh.price - currentPrice)
-    ? { type: 'LOW', price: bestLow.price, index: bestLow.index }
-    : { type: 'HIGH', price: bestHigh.price, index: bestHigh.index };
-
-  return { ...chosen, barsAgo: Math.max(1, n - 1 - chosen.index) };
-}
-
-function analyzeAdaptiveSwingMap(klines15m, currentPrice, snapNow, m5Snap, deltaNow, hlData, rollingStats, precomputed = null, sfAlign = null, sessionCtx = null, liqInfo = null, thresholds = null) {
-  const sc = sessionCtx?.flowScale ?? 1;
-  const { sigHighs, sigLows, cfg } = precomputed || extractAdaptiveSwingPoints(klines15m);
-  const slice = klines15m.slice(-cfg.windowBars);
-  const fallbackHigh = Math.max(...slice.map(k => parseFloat(k[2])));
-  const fallbackLow = Math.min(...slice.map(k => parseFloat(k[3])));
-
-  const lastHigh = sigHighs[sigHighs.length - 1] || { price: fallbackHigh, barsAgo: 1 };
-  const prevHigh = sigHighs[sigHighs.length - 2] || null;
-  const lastLow = sigLows[sigLows.length - 1] || { price: fallbackLow, barsAgo: 1 };
-  const prevLow = sigLows[sigLows.length - 2] || null;
-
-  const highTrend = prevHigh ? (lastHigh.price > prevHigh.price ? 'HH' : 'LH') : 'SWG-H';
-  const lowTrend = prevLow ? (lastLow.price > prevLow.price ? 'HL' : 'LL') : 'SWG-L';
-
-  const span = Math.max(lastHigh.price - lastLow.price, currentPrice * 0.004);
-  const posInCorridor = Math.max(0, Math.min(1, (currentPrice - lastLow.price) / span));
-
-  const brkFactor = 1 - (thresholds?.breakTolPct ?? 0.0035);
-  const isBreakdownBelowLow = currentPrice < lastLow.price * brkFactor;
-
-  const fSw = snapNow['SWING'].fut;
-  const sSw = snapNow['SWING'].spot;
-  const f15 = snapNow['15m'].fut;
-  const f1h = snapNow['1h'].fut;
-  const f4h = snapNow['4h'].fut;
-  const dF15 = deltaNow['15m']?.fut ?? 0;
-  const f5Weighted = m5Snap.fut * m5Snap.weightMult;
-
-  const shortSqueezeBias = (hlData && hlData.fundingHourly < -0.00005) || Boolean(liqInfo?.shortCrowded);
-  const longHeavyBias = (hlData && hlData.fundingHourly > 0.00015) || Boolean(liqInfo?.longCrowded);
-
-  const rateTh = thresholds?.ratePerMinThresh ?? (120000 * sc);
-  const f15Th = thresholds?.m15FlowThresh ?? (200000 * sc);
-  const m5Th = thresholds?.micro5mCumThresh ?? (150000 * sc);
-
-  const rollingEasingBear = rollingStats.hasHistory && (rollingStats.f15PerMin > rateTh || rollingStats.deceleratingDown) && rollingStats.consistencyPct >= 55;
-  const rollingEasingBull = rollingStats.hasHistory && rollingStats.f15PerMin < -rateTh && rollingStats.consistencyPct >= 60;
-
-  const macroBearish = f4h < 0 || (f1h < 0 && posInCorridor <= 0.5);
-  const sellingEasing = !isBreakdownBelowLow && (f5Weighted > m5Th * 0.3 || m5Snap.isAbsorption || dF15 > f15Th || rollingEasingBear || (fSw > 0 && lowTrend === 'HL'));
-  const buyingEasing = (f5Weighted < -m5Th * 0.3 || dF15 < -f15Th || rollingEasingBull || (fSw < 0 && highTrend === 'LH'));
-
-  const validBullBreak = currentPrice > lastHigh.price && fSw > 0 && f5Weighted >= -m5Th &&
-    !sfAlign?.isLeverageTrap && !sfAlign?.upperWickRejection && (sfAlign?.spotBuyPct ?? 50) >= 49.0;
-
-  let mapSignal = 'MID_CORRIDOR';
-  let mapHeadline = '';
-  let mapAdvice = '';
-  let mapScoreBias = 0;
-
-  if (isBreakdownBelowLow) {
-    mapSignal = 'BEAR_BREAK_READY';
-    mapScoreBias = longHeavyBias ? -38 : -32;
-    mapHeadline = `Διάσπαση κάτω από ${lowTrend} ($${fmtPrice(lastLow.price)}) — τιμή στα $${fmtPrice(currentPrice)}`;
-    mapAdvice = `Η τιμή έσπασε κάτω από το ${lowTrend} ($${fmtPrice(lastLow.price)}). Μην το περνάς για στήριξη/εξάντληση όσο δεν ανακτά το επίπεδο (5m: ${fmtUsd(m5Snap.fut)}, ${rollingStats.label}) · ${liqInfo?.magnetSummary || ''}.`;
-  } else if (macroBearish && posInCorridor <= 0.45 && sellingEasing) {
-    mapSignal = 'DROP_EXHAUSTION_ENTRY';
-    mapScoreBias = shortSqueezeBias ? 34 : 28;
-    mapHeadline = `Επιβράδυνση πτώσης κοντά στο ${lowTrend} ($${fmtPrice(lastLow.price)}) — έλεγχος εισόδου`;
-    mapAdvice = `[${sessionCtx?.label || ''}] Η ροή μαλακώνει (5m: ${fmtUsd(m5Snap.fut)} [${m5Snap.qualityTag}], ${rollingStats.label}).${shortSqueezeBias ? ' Πιέζονται shorts.' : ''} Έλεγχος 5m/15m επιβεβαίωσης αντί για κυνηγητό σορτ.`;
-  } else if (validBullBreak) {
-    mapSignal = 'BULL_BREAK_READY';
-    mapScoreBias = (shortSqueezeBias ? 38 : 32) + (rollingStats.spotLeading || sfAlign?.code === 'BOTH_BUYING' ? 6 : 0);
-    mapHeadline = `Διάσπαση πάνω από ${highTrend} ($${fmtPrice(lastHigh.price)}) με καύσιμο CVD`;
-    mapAdvice = `Σπάσιμο τοπικής κορυφής με ροή κύματος (${fmtUsd(fSw)} Perp / ${fmtUsd(sSw)} Spot · ${sfAlign?.label || ''} · 5m ${fmtUsd(m5Snap.fut)}).`;
-  } else if (currentPrice > lastHigh.price && fSw > 0 && (sfAlign?.isLeverageTrap || sfAlign?.upperWickRejection)) {
-    mapSignal = 'RALLY_EXHAUSTION_WAIT';
-    mapScoreBias = -18;
-    mapHeadline = `Πέρασμα πάνω από ${highTrend} ($${fmtPrice(lastHigh.price)}) με κίνδυνο παγίδας/wick`;
-    mapAdvice = `Η κίνηση πάνω από το τοπικό υψηλό συνοδεύεται από ${sfAlign?.upperWickRejection ? 'άνω ουρά απόρριψης' : sfAlign?.shortDesc || 'ασυμφωνία Spot/Perp'} (5m ${fmtUsd(m5Snap.fut)}). Αναμονή για καθαρή επιβεβαίωση.`;
-  } else if (currentPrice < lastLow.price && fSw < 0 && !sellingEasing) {
-    mapSignal = 'BEAR_BREAK_READY';
-    mapScoreBias = longHeavyBias ? -38 : -32;
-    mapHeadline = `Διάσπαση κάτω από ${lowTrend} ($${fmtPrice(lastLow.price)}) με πίεση CVD`;
-    mapAdvice = `Πέρασμα κάτω από το τοπικό χαμηλό με αρνητική πίεση (${fmtUsd(fSw)} Perp, 5m ${fmtUsd(m5Snap.fut)}) · ${liqInfo?.magnetSummary || ''}.`;
-  } else if (posInCorridor >= 0.65 && buyingEasing) {
-    mapSignal = 'RALLY_EXHAUSTION_WAIT';
-    mapScoreBias = longHeavyBias ? -30 : -24;
-    mapHeadline = `Χάνει φόρα η άνοδος προς ${highTrend} ($${fmtPrice(lastHigh.price)}) — πιθανό LH / αναμονή`;
-    mapAdvice = `Η τιμή είναι κοντά στην κορυφή του διαδρόμου (${Math.round(posInCorridor * 100)}%), αλλά η ροή επιβραδύνει (5m ${fmtUsd(m5Snap.fut)}, ${rollingStats.label}). Αναμονή για επανεξέταση.`;
-  } else if (posInCorridor <= 0.35 && !sellingEasing) {
-    mapSignal = 'BEAR_BREAK_READY';
-    mapScoreBias = -22;
-    mapHeadline = `Πίεση προς τοπικό χαμηλό $${fmtPrice(lastLow.price)} χωρίς ένδειξη φρεναρίσματος`;
-    mapAdvice = `Οι πωλητές διατηρούν ρυθμό (5m ${fmtUsd(m5Snap.fut)}, 15m: ${fmtUsd(f15)}). Καλύτερα να φανεί επιβράδυνση πριν από κόντρα είσοδο.`;
-  } else {
-    mapSignal = 'MID_CORRIDOR';
-    mapScoreBias = 0;
-    mapHeadline = `Διάδρομος $${fmtPrice(lastLow.price)} (${lowTrend}) ↔ $${fmtPrice(lastHigh.price)} (${highTrend})`;
-    mapAdvice = `[${sessionCtx?.label || ''}] Η τιμή βρίσκεται στο ${Math.round(posInCorridor * 100)}% του δυναμικού διαδρόμου (${cfg.windowBars}×15m · ${cfg.modeLabel} · 5m ${fmtUsd(m5Snap.fut)}).`;
-  }
-
-  return {
-    lastHigh: lastHigh.price,
-    lastLow: lastLow.price,
-    highTrend,
-    lowTrend,
-    posInCorridor,
-    isBreakdownBelowLow,
-    mapSignal,
-    mapHeadline,
-    mapAdvice,
-    mapScoreBias,
-    windowBars: cfg.windowBars,
-    modeLabel: cfg.modeLabel
-  };
-}
-
-// Autonomous background critic: flags blind spots, contradictions, rolling exhaustion, or traps
-function evaluateAutonomousAdvisor(ctx) {
-  const { currentPrice, struct, swingMap, diag, snapNow, m5Snap, deltaNow, hlData, rollingStats, prevSwingLeg, shadowInfo, sfAlign, sessionCtx, liqInfo, macroLeg, thresholds } = ctx;
-  const sc = sessionCtx?.flowScale ?? 1;
-  const fSw = snapNow['SWING'].fut;
-  const sSw = snapNow['SWING'].spot;
-  const f1h = snapNow['1h'].fut;
-  const s1h = snapNow['1h'].spot;
-  const f4h = snapNow['4h'].fut;
-  const dF1h = deltaNow['1h']?.fut ?? 0;
-
-  const rateTh = thresholds?.ratePerMinThresh ?? (120000 * sc);
-  const f1hBurstTh = Math.max(500000 * sc, (thresholds?.m15FlowThresh ?? 200000 * sc) * 6);
-
-  let code = null;
-  let title = '';
-  let msg = '';
-
-  if (macroLeg?.hasLeg && macroLeg.losePts >= 60 && Math.abs(macroLeg.legDeltaPct) >= 2.0) {
-    code = 'MACRO_LEG_VULNERABLE';
-    title = 'ΣΥΜΒΟΥΛΟΣ · ΕΥΑΛΩΤΗ ΜΑΚΡΟ-ΚΙΝΗΣΗ';
-    msg = macroLeg.detail;
-  } else if (sessionCtx?.code === 'WEEKEND_THIN' && liqInfo?.longCrowded && swingMap.posInCorridor >= 0.65) {
-    code = 'WKND_LONG_TRAP';
-    title = 'ΣΥΜΒΟΥΛΟΣ · ΣΚ ΛΕΠΤΟ ΒΙΒΛΙΟ & LONGS';
-    msg = `Σαββατοκύριακο με λεπτό βιβλίο, θετικό funding και ${liqInfo.magnetSummary}. Υψηλός κίνδυνος για απότομο καθοδικό sweep.`;
-  } else if (sfAlign?.code === 'BOTH_SELLING' && currentPrice >= state.prevPrice) {
-    code = 'BOTH_SELLING_RALLY';
-    title = 'ΣΥΜΒΟΥΛΟΣ · BOTH SELLING ΣΤΗΝ ΑΝΟΔΟ';
-    msg = `Και τα Futures (${fmtUsd(snapNow['15m'].fut)}) και το Spot (${fmtUsd(snapNow['15m'].spot)}, Spot Buy ${sfAlign.spotBuyPct.toFixed(1)}%) έχουν καθαρή πώληση. Προσοχή σε κίνηση ξετυλίγματος/squeeze χωρίς αγοραστική στήριξη.`;
-  } else if (sfAlign?.isLeverageTrap) {
-    code = 'PERP_SPOT_TRAP';
-    title = 'ΣΥΜΒΟΥΛΟΣ · ΑΝΟΔΟΣ ΜΕ ΜΟΧΛΕΥΣΗ / ΧΩΡΙΣ SPOT';
-    msg = `${sfAlign.shortDesc} (1h Perp ${fmtUsd(f1h)} / Spot ${fmtUsd(s1h)} · CB vol ×${sfAlign.cbRelVol.toFixed(1)}). Απόφυγε βιαστικό κυνηγητό ψηλά.`;
-  } else if (diag.totalScore >= 15 && s1h < -rateTh * 2 && f4h < -f1hBurstTh * 15) {
-    code = 'SPOT_VS_4H_TRAP';
-    title = 'ΣΥΜΒΟΥΛΟΣ · ΑΝΤΙΦΑΣΗ SPOT & 4H';
-    msg = `Το score δείχνει θετικό (${diag.totalScore}), αλλά το 1h Spot είναι αρνητικό (${fmtUsd(s1h)}) και το 4h βαραίνει (${fmtUsd(f4h)}). Μην περάσεις εύκολα το ριμπάουντ για αλλαγή κύριας τάσης.`;
-  } else if (rollingStats.hasHistory && rollingStats.perpOnlyPush && rollingStats.consistencyPct >= 65 &&
-           (swingMap.posInCorridor >= 0.70 || swingMap.posInCorridor <= 0.30)) {
-    code = 'ROLLING_PERP_ONLY';
-    title = 'ΣΥΜΒΟΥΛΟΣ · ΚΙΝΗΣΗ ΜΟΝΟ ΜΕ PERPS';
-    msg = `Στα τελευταία ${rollingStats.elapsedMin.toFixed(1)} λεπτά τα futures τρέχουν (${fmtUsd(rollingStats.f15PerMin)}/λ, ${rollingStats.consistencyPct}% συνέπεια) αλλά το Spot κινείται αντίθετα (${fmtUsd(rollingStats.s15PerMin)}/λ). Υψηλός κίνδυνος sweep/αναστροφής.`;
-  } else if (prevSwingLeg && Math.abs(prevSwingLeg.fut) > f1hBurstTh * 2.5 &&
-           Math.sign(fSw) === Math.sign(prevSwingLeg.fut) &&
-           Math.abs(fSw) < Math.abs(prevSwingLeg.fut) * 0.45 &&
-           (swingMap.posInCorridor >= 0.72 || swingMap.posInCorridor <= 0.28)) {
-    code = 'SWING_LEG_DIVERGENCE';
-    title = 'ΣΥΜΒΟΥΛΟΣ · ΑΔΥΝΑΜΟ SWING LEG';
-    msg = `Το τρέχον swing (${fmtUsd(fSw)}) έχει κάτω από το μισό καύσιμο σε σχέση με το προηγούμενο κύμα (${fmtUsd(prevSwingLeg.fut)} από $${fmtPrice(prevSwingLeg.price)}). Προσοχή σε εξάντληση.`;
-  } else if (swingMap.posInCorridor >= 0.75 && fSw > 0 && sSw <= 0 && (f4h < 0 || f1h < 0)) {
-    code = 'HIGH_FADE_RISK';
-    title = 'ΣΥΜΒΟΥΛΟΣ · ΠΙΕΣΗ ΣΤΟ ΑΝΩ ΑΚΡΟ';
-    msg = `Η τιμή φτάνει στο ${Math.round(swingMap.posInCorridor * 100)}% του διαδρόμου προς ${swingMap.highTrend} ($${fmtPrice(swingMap.lastHigh)}) με θετικό Perp swing (${fmtUsd(fSw)}) αλλά χωρίς στήριξη Spot (${fmtUsd(sSw)}). Πρόσεξε το ρίσκο απόρριψης/LH.`;
-  } else if (m5Snap.isAbsorption && (swingMap.posInCorridor <= 0.35 || swingMap.posInCorridor >= 0.65 || currentPrice <= struct.demandTop)) {
-    code = 'ABSORPTION_WATCH';
-    title = 'ΣΥΜΒΟΥΛΟΣ · ΑΠΟΡΡΟΦΗΣΗ ΣΕ ΚΡΙΣΙΜΟ ΣΗΜΕΙΟ';
-    msg = `Καταγράφηκε απορρόφηση στο 5m (${fmtUsd(m5Snap.fut)}) κοντά σε κρίσιμη ζώνη. Μεγάλη ροή χωρίς αναλογική κίνηση τιμής συχνά προηγείται στροφής ή απότομου ξεσπάσματος — περίμενε κλείσιμο επιβεβαίωσης.`;
-  } else if (swingMap.mapSignal === 'DROP_EXHAUSTION_ENTRY' && currentPrice < struct.softPivot) {
-    code = 'DROP_EASING_CHECK';
-    title = 'ΣΥΜΒΟΥΛΟΣ · ΦΡΕΝΑΡΙΣΜΑ ΠΤΩΣΗΣ';
-    msg = `Οι πωλητές μαλακώνουν κοντά στο ${swingMap.lowTrend} ($${fmtPrice(swingMap.lastLow)}), όμως η τιμή είναι ακόμα κάτω από το S-Pivot ($${fmtPrice(struct.softPivot)}) και το H-Pivot στα $${fmtPrice(struct.hardPivot)}. Έλεγχος επιβεβαίωσης αντί για βιασύνη.`;
-  } else if (hlData && Math.abs(hlData.annualizedPct) >= 25 && Math.abs(dF1h) >= f1hBurstTh) {
-    const dirSide = hlData.fundingHourly < 0 ? 'SHORTS' : 'LONGS';
-    code = `HL_SKEW_${dirSide}`;
-    title = `ΣΥΜΒΟΥΛΟΣ · ΠΙΕΣΗ ${dirSide} ΣΤΟ HL`;
-    msg = `Στο Hyperliquid το funding είναι έντονο (${hlData.annualizedPct.toFixed(1)}% ετησιοποιημένο · OI ${fmtUsd(hlData.oiUsd)}) ενώ η 1h ροή κινείται απότομα (${fmtUsd(dF1h)}). Υψηλή πιθανότητα νευρικής εκκαθάρισης/squeeze.`;
-  } else if (shadowInfo?.activeSweep && shadowInfo.activeSweep.cycles >= 3) {
-    code = 'SWEEP_DURATION_CHECK';
-    title = 'ΣΥΜΒΟΥΛΟΣ · ΔΙΑΡΚΕΙΑ SWEEP';
-    msg = `Το sweep (${shadowInfo.activeSweep.side}) στα $${fmtPrice(shadowInfo.activeSweep.extremePrice)} κρατάει ${shadowInfo.activeSweep.cycles} κύκλους. Αν δεν ανακτήσει γρήγορα, το sweep μπορεί να γυρίσει σε κανονικό break.`;
-  }
-
-  if (!code) return null;
-
-  const nowMs = Date.now();
-  const priceBucket = Math.max(currentPrice * 0.0008, 0.0001);
-  const signature = `${code}|${Math.round(currentPrice / priceBucket)}|${Math.round(diag.totalScore / 10)}`;
-  const elapsedMs = nowMs - state.lastAdvisorTs;
-
-  if (signature === state.lastAdvisorSignature && elapsedMs < 90000) {
-    return null;
-  }
-  if (elapsedMs < 25000) {
-    return null;
-  }
-
-  state.lastAdvisorSignature = signature;
-  state.lastAdvisorTs = nowMs;
-  return { code, title, msg };
-}
-
-function findStartIndexByTs(list, anchorTs, tsExtractor) {
-  if (!Array.isArray(list) || !list.length || !anchorTs) return null;
-  const idx = list.findIndex(k => tsExtractor(k) >= anchorTs);
-  return idx >= 0 ? idx : Math.max(0, list.length - 8);
 }
 
 async function fetchBybitData(sym, anchorTs = null) {
@@ -1826,6 +1765,30 @@ async function fetchBybitData(sym, anchorTs = null) {
   } catch (e) {
     return null;
   }
+}
+
+function calcOkxFlowFromKlines(list, bars, startIndex = null) {
+  if (!Array.isArray(list) || !list.length) return null;
+  const slice = startIndex !== null
+    ? list.slice(Math.max(0, startIndex))
+    : list.slice(-bars);
+  let delta = 0;
+  let totalVol = 0;
+  let buyVol = 0;
+  for (const k of slice) {
+    const o = parseFloat(k[1]);
+    const h = parseFloat(k[2]);
+    const l = parseFloat(k[3]);
+    const c = parseFloat(k[4]);
+    const quoteVol = parseFloat(k[7]) || 0;
+    const range = Math.max(h - l, o * 0.0002);
+    const bodyRatio = Math.max(-1, Math.min(1, (c - o) / range));
+    const d = quoteVol * bodyRatio * 0.35;
+    delta += d;
+    totalVol += quoteVol;
+    buyVol += quoteVol * (0.5 + bodyRatio * 0.175);
+  }
+  return { delta, totalVol, buyVol, count: slice.length };
 }
 
 async function fetchOkxData(sym, anchorTs = null) {
@@ -2162,7 +2125,218 @@ function computeDynamicStructure(klines, currentPrice, cvd1hDelta, windowBars = 
   };
 }
 
-function computeWeightedDiagnosis(struct, snapNow, m5Snap, swingAnchor, swingMap, rollingStats, currentPrice, shadowAdj = 0, sfAlign = null, sessionCtx = null, thresholds = null) {
+function analyzeAdaptiveSwingMap(klines15m, currentPrice, snapNow, m5Snap, deltaNow, hlData, rollingStats, precomputed = null, sfAlign = null, sessionCtx = null, liqInfo = null, thresholds = null, wallInfo = null) {
+  const sc = sessionCtx?.flowScale ?? 1;
+  const { sigHighs, sigLows, cfg } = precomputed || extractAdaptiveSwingPoints(klines15m);
+  const slice = klines15m.slice(-cfg.windowBars);
+  const fallbackHigh = Math.max(...slice.map(k => parseFloat(k[2])));
+  const fallbackLow = Math.min(...slice.map(k => parseFloat(k[3])));
+
+  const lastHigh = sigHighs[sigHighs.length - 1] || { price: fallbackHigh, barsAgo: 1 };
+  const prevHigh = sigHighs[sigHighs.length - 2] || null;
+  const lastLow = sigLows[sigLows.length - 1] || { price: fallbackLow, barsAgo: 1 };
+  const prevLow = sigLows[sigLows.length - 2] || null;
+
+  const highTrend = prevHigh ? (lastHigh.price > prevHigh.price ? 'HH' : 'LH') : 'SWG-H';
+  const lowTrend = prevLow ? (lastLow.price > prevLow.price ? 'HL' : 'LL') : 'SWG-L';
+
+  const span = Math.max(lastHigh.price - lastLow.price, currentPrice * 0.004);
+  const posInCorridor = Math.max(0, Math.min(1, (currentPrice - lastLow.price) / span));
+
+  const brkFactor = 1 - (thresholds?.breakTolPct ?? 0.0035);
+  const isBreakdownBelowLow = currentPrice < lastLow.price * brkFactor;
+
+  const fSw = snapNow['SWING'].fut;
+  const sSw = snapNow['SWING'].spot;
+  const f15 = snapNow['15m'].fut;
+  const f1h = snapNow['1h'].fut;
+  const f4h = snapNow['4h'].fut;
+  const dF15 = deltaNow['15m']?.fut ?? 0;
+  const f5Weighted = m5Snap.fut * m5Snap.weightMult;
+
+  const shortSqueezeBias = (hlData && hlData.fundingHourly < -0.00005) || Boolean(liqInfo?.shortCrowded);
+  const longHeavyBias = (hlData && hlData.fundingHourly > 0.00015) || Boolean(liqInfo?.longCrowded);
+
+  const rateTh = thresholds?.ratePerMinThresh ?? (120000 * sc);
+  const f15Th = thresholds?.m15FlowThresh ?? (200000 * sc);
+  const m5Th = thresholds?.micro5mCumThresh ?? (150000 * sc);
+
+  const rollingEasingBear = rollingStats.hasHistory && (rollingStats.f15PerMin > rateTh || rollingStats.deceleratingDown) && rollingStats.consistencyPct >= 55;
+  const rollingEasingBull = rollingStats.hasHistory && rollingStats.f15PerMin < -rateTh && rollingStats.consistencyPct >= 60;
+
+  const wallSupportsLower = Boolean(
+    wallInfo?.nearestBid &&
+    Math.abs(wallInfo.nearestBid.distPct) / 100 <= (thresholds?.nearZonePct ?? 0.0035) * 1.5 &&
+    (wallInfo.nearestBid.status === 'ABSORBING' || wallInfo.nearestBid.status === 'REINFORCED' || wallInfo.nearestBid.status === 'HELD')
+  );
+
+  const macroBearish = f4h < 0 || (f1h < 0 && posInCorridor <= 0.5);
+  const sellingEasing = !isBreakdownBelowLow && (f5Weighted > m5Th * 0.3 || m5Snap.isAbsorption || wallSupportsLower || dF15 > f15Th || rollingEasingBear || (fSw > 0 && lowTrend === 'HL'));
+  const buyingEasing = (f5Weighted < -m5Th * 0.3 || dF15 < -f15Th || rollingEasingBull || (fSw < 0 && highTrend === 'LH'));
+
+  const validBullBreak = currentPrice > lastHigh.price && fSw > 0 && f5Weighted >= -m5Th &&
+    !sfAlign?.isLeverageTrap && !sfAlign?.upperWickRejection && (sfAlign?.spotBuyPct ?? 50) >= 49.0;
+
+  let mapSignal = 'MID_CORRIDOR';
+  let mapHeadline = '';
+  let mapAdvice = '';
+  let mapScoreBias = 0;
+
+  if (isBreakdownBelowLow) {
+    mapSignal = 'BEAR_BREAK_READY';
+    mapScoreBias = longHeavyBias ? -38 : -32;
+    mapHeadline = `Διάσπαση κάτω από ${lowTrend} ($${fmtPrice(lastLow.price)}) — τιμή στα $${fmtPrice(currentPrice)}`;
+    mapAdvice = `Η τιμή έσπασε κάτω από το ${lowTrend} ($${fmtPrice(lastLow.price)}). Μην το περνάς για στήριξη/εξάντληση όσο δεν ανακτά το επίπεδο (5m: ${fmtUsd(m5Snap.fut)}, ${rollingStats.label}) · ${liqInfo?.magnetSummary || ''}.`;
+  } else if (macroBearish && posInCorridor <= 0.45 && sellingEasing) {
+    mapSignal = 'DROP_EXHAUSTION_ENTRY';
+    mapScoreBias = (shortSqueezeBias ? 34 : 28) + (wallSupportsLower ? 4 : 0);
+    mapHeadline = `Επιβράδυνση πτώσης κοντά στο ${lowTrend} ($${fmtPrice(lastLow.price)}) — έλεγχος εισόδου`;
+    mapAdvice = `[${sessionCtx?.label || ''}] Η ροή μαλακώνει (5m: ${fmtUsd(m5Snap.fut)} [${m5Snap.qualityTag}], ${rollingStats.label})${wallSupportsLower ? ` · Bid $${fmtPrice(wallInfo.nearestBid.price)} (${wallInfo.nearestBid.status})` : ''}.${shortSqueezeBias ? ' Πιέζονται shorts.' : ''} Έλεγχος 5m/15m επιβεβαίωσης αντί για κυνηγητό σορτ.`;
+  } else if (validBullBreak) {
+    mapSignal = 'BULL_BREAK_READY';
+    mapScoreBias = (shortSqueezeBias ? 38 : 32) + (rollingStats.spotLeading || sfAlign?.code === 'BOTH_BUYING' ? 6 : 0);
+    mapHeadline = `Διάσπαση πάνω από ${highTrend} ($${fmtPrice(lastHigh.price)}) με καύσιμο CVD`;
+    mapAdvice = `Σπάσιμο τοπικής κορυφής με ροή κύματος (${fmtUsd(fSw)} Perp / ${fmtUsd(sSw)} Spot · ${sfAlign?.label || ''} · 5m ${fmtUsd(m5Snap.fut)}).`;
+  } else if (currentPrice > lastHigh.price && fSw > 0 && (sfAlign?.isLeverageTrap || sfAlign?.upperWickRejection)) {
+    mapSignal = 'RALLY_EXHAUSTION_WAIT';
+    mapScoreBias = -18;
+    mapHeadline = `Πέρασμα πάνω από ${highTrend} ($${fmtPrice(lastHigh.price)}) με κίνδυνο παγίδας/wick`;
+    mapAdvice = `Η κίνηση πάνω από το τοπικό υψηλό συνοδεύεται από ${sfAlign?.upperWickRejection ? 'άνω ουρά απόρριψης' : sfAlign?.shortDesc || 'ασυμφωνία Spot/Perp'} (5m ${fmtUsd(m5Snap.fut)}). Αναμονή για καθαρή επιβεβαίωση.`;
+  } else if (currentPrice < lastLow.price && fSw < 0 && !sellingEasing) {
+    mapSignal = 'BEAR_BREAK_READY';
+    mapScoreBias = longHeavyBias ? -38 : -32;
+    mapHeadline = `Διάσπαση κάτω από ${lowTrend} ($${fmtPrice(lastLow.price)}) με πίεση CVD`;
+    mapAdvice = `Πέρασμα κάτω από το τοπικό χαμηλό με αρνητική πίεση (${fmtUsd(fSw)} Perp, 5m ${fmtUsd(m5Snap.fut)}) · ${liqInfo?.magnetSummary || ''}.`;
+  } else if (posInCorridor >= 0.65 && buyingEasing) {
+    mapSignal = 'RALLY_EXHAUSTION_WAIT';
+    mapScoreBias = longHeavyBias ? -30 : -24;
+    mapHeadline = `Χάνει φόρα η άνοδος προς ${highTrend} ($${fmtPrice(lastHigh.price)}) — πιθανό LH / αναμονή`;
+    mapAdvice = `Η τιμή είναι κοντά στην κορυφή του διαδρόμου (${Math.round(posInCorridor * 100)}%), αλλά η ροή επιβραδύνει (5m ${fmtUsd(m5Snap.fut)}, ${rollingStats.label}). Αναμονή για επανεξέταση.`;
+  } else if (posInCorridor <= 0.35 && !sellingEasing) {
+    mapSignal = 'BEAR_BREAK_READY';
+    mapScoreBias = -22;
+    mapHeadline = `Πίεση προς τοπικό χαμηλό $${fmtPrice(lastLow.price)} χωρίς ένδειξη φρεναρίσματος`;
+    mapAdvice = `Οι πωλητές διατηρούν ρυθμό (5m ${fmtUsd(m5Snap.fut)}, 15m: ${fmtUsd(f15)}). Καλύτερα να φανεί επιβράδυνση πριν από κόντρα είσοδο.`;
+  } else {
+    mapSignal = 'MID_CORRIDOR';
+    mapScoreBias = 0;
+    mapHeadline = `Διάδρομος $${fmtPrice(lastLow.price)} (${lowTrend}) ↔ $${fmtPrice(lastHigh.price)} (${highTrend})`;
+    mapAdvice = `[${sessionCtx?.label || ''}] Η τιμή βρίσκεται στο ${Math.round(posInCorridor * 100)}% του δυναμικού διαδρόμου (${cfg.windowBars}×15m · ${cfg.modeLabel} · 5m ${fmtUsd(m5Snap.fut)}).`;
+  }
+
+  return {
+    lastHigh: lastHigh.price,
+    lastLow: lastLow.price,
+    highTrend,
+    lowTrend,
+    posInCorridor,
+    isBreakdownBelowLow,
+    mapSignal,
+    mapHeadline,
+    mapAdvice,
+    mapScoreBias,
+    windowBars: cfg.windowBars,
+    modeLabel: cfg.modeLabel
+  };
+}
+
+// Autonomous background critic: flags blind spots, contradictions, rolling exhaustion, or traps
+function evaluateAutonomousAdvisor(ctx) {
+  const { currentPrice, struct, swingMap, diag, snapNow, m5Snap, deltaNow, hlData, rollingStats, prevSwingLeg, shadowInfo, sfAlign, sessionCtx, liqInfo, macroLeg, thresholds, wallInfo } = ctx;
+  const sc = sessionCtx?.flowScale ?? 1;
+  const fSw = snapNow['SWING'].fut;
+  const sSw = snapNow['SWING'].spot;
+  const f1h = snapNow['1h'].fut;
+  const s1h = snapNow['1h'].spot;
+  const f4h = snapNow['4h'].fut;
+  const dF1h = deltaNow['1h']?.fut ?? 0;
+
+  const rateTh = thresholds?.ratePerMinThresh ?? (120000 * sc);
+  const f1hBurstTh = Math.max(500000 * sc, (thresholds?.m15FlowThresh ?? 200000 * sc) * 6);
+
+  let code = null;
+  let title = '';
+  let msg = '';
+
+  if (wallInfo?.nearestBid && wallInfo.nearestBid.status === 'EATING' && Math.abs(wallInfo.nearestBid.distPct) / 100 <= (thresholds?.nearZonePct ?? 0.0035) * 1.4) {
+    code = 'BID_WALL_EATING';
+    title = 'ΣΥΜΒΟΥΛΟΣ · ΤΡΩΓΕΤΑΙ BID ΤΟΙΧΟΣ';
+    msg = `Ο τοίχος στήριξης στα $${fmtPrice(wallInfo.nearestBid.price)} (${fmtUsd(wallInfo.nearestBid.usd)}) μειώνεται γρήγορα (${Math.round((wallInfo.nearestBid.changeRatio || 0) * 100)}%). Μην βασίζεσαι σε αυτόν χωρίς επιβεβαίωση απορρόφησης.`;
+  } else if (macroLeg?.hasLeg && macroLeg.losePts >= 60 && Math.abs(macroLeg.legDeltaPct) >= 2.0) {
+    code = 'MACRO_LEG_VULNERABLE';
+    title = 'ΣΥΜΒΟΥΛΟΣ · ΕΥΑΛΩΤΗ ΜΑΚΡΟ-ΚΙΝΗΣΗ';
+    msg = macroLeg.detail;
+  } else if (sessionCtx?.code === 'WEEKEND_THIN' && liqInfo?.longCrowded && swingMap.posInCorridor >= 0.65) {
+    code = 'WKND_LONG_TRAP';
+    title = 'ΣΥΜΒΟΥΛΟΣ · ΣΚ ΛΕΠΤΟ ΒΙΒΛΙΟ & LONGS';
+    msg = `Σαββατοκύριακο με λεπτό βιβλίο, θετικό funding και ${liqInfo.magnetSummary}. Υψηλός κίνδυνος για απότομο καθοδικό sweep.`;
+  } else if (sfAlign?.code === 'BOTH_SELLING' && currentPrice >= state.prevPrice) {
+    code = 'BOTH_SELLING_RALLY';
+    title = 'ΣΥΜΒΟΥΛΟΣ · BOTH SELLING ΣΤΗΝ ΑΝΟΔΟ';
+    msg = `Και τα Futures (${fmtUsd(snapNow['15m'].fut)}) και το Spot (${fmtUsd(snapNow['15m'].spot)}, Spot Buy ${sfAlign.spotBuyPct.toFixed(1)}%) έχουν καθαρή πώληση. Προσοχή σε κίνηση ξετυλίγματος/squeeze χωρίς αγοραστική στήριξη.`;
+  } else if (sfAlign?.isLeverageTrap) {
+    code = 'PERP_SPOT_TRAP';
+    title = 'ΣΥΜΒΟΥΛΟΣ · ΑΝΟΔΟΣ ΜΕ ΜΟΧΛΕΥΣΗ / ΧΩΡΙΣ SPOT';
+    msg = `${sfAlign.shortDesc} (1h Perp ${fmtUsd(f1h)} / Spot ${fmtUsd(s1h)} · CB vol ×${sfAlign.cbRelVol.toFixed(1)}). Απόφυγε βιαστικό κυνηγητό ψηλά.`;
+  } else if (diag.totalScore >= 15 && s1h < -rateTh * 2 && f4h < -f1hBurstTh * 15) {
+    code = 'SPOT_VS_4H_TRAP';
+    title = 'ΣΥΜΒΟΥΛΟΣ · ΑΝΤΙΦΑΣΗ SPOT & 4H';
+    msg = `Το score δείχνει θετικό (${diag.totalScore}), αλλά το 1h Spot είναι αρνητικό (${fmtUsd(s1h)}) και το 4h βαραίνει (${fmtUsd(f4h)}). Μην περάσεις εύκολα το ριμπάουντ για αλλαγή κύριας τάσης.`;
+  } else if (rollingStats.hasHistory && rollingStats.perpOnlyPush && rollingStats.consistencyPct >= 65 &&
+           (swingMap.posInCorridor >= 0.70 || swingMap.posInCorridor <= 0.30)) {
+    code = 'ROLLING_PERP_ONLY';
+    title = 'ΣΥΜΒΟΥΛΟΣ · ΚΙΝΗΣΗ ΜΟΝΟ ΜΕ PERPS';
+    msg = `Στα τελευταία ${rollingStats.elapsedMin.toFixed(1)} λεπτά τα futures τρέχουν (${fmtUsd(rollingStats.f15PerMin)}/λ, ${rollingStats.consistencyPct}% συνέπεια) αλλά το Spot κινείται αντίθετα (${fmtUsd(rollingStats.s15PerMin)}/λ). Υψηλός κίνδυνος sweep/αναστροφής.`;
+  } else if (prevSwingLeg && Math.abs(prevSwingLeg.fut) > f1hBurstTh * 2.5 &&
+           Math.sign(fSw) === Math.sign(prevSwingLeg.fut) &&
+           Math.abs(fSw) < Math.abs(prevSwingLeg.fut) * 0.45 &&
+           (swingMap.posInCorridor >= 0.72 || swingMap.posInCorridor <= 0.28)) {
+    code = 'SWING_LEG_DIVERGENCE';
+    title = 'ΣΥΜΒΟΥΛΟΣ · ΑΔΥΝΑΜΟ SWING LEG';
+    msg = `Το τρέχον swing (${fmtUsd(fSw)}) έχει κάτω από το μισό καύσιμο σε σχέση με το προηγούμενο κύμα (${fmtUsd(prevSwingLeg.fut)} από $${fmtPrice(prevSwingLeg.price)}). Προσοχή σε εξάντληση.`;
+  } else if (swingMap.posInCorridor >= 0.75 && fSw > 0 && sSw <= 0 && (f4h < 0 || f1h < 0)) {
+    code = 'HIGH_FADE_RISK';
+    title = 'ΣΥΜΒΟΥΛΟΣ · ΠΙΕΣΗ ΣΤΟ ΑΝΩ ΑΚΡΟ';
+    msg = `Η τιμή φτάνει στο ${Math.round(swingMap.posInCorridor * 100)}% του διαδρόμου προς ${swingMap.highTrend} ($${fmtPrice(swingMap.lastHigh)}) με θετικό Perp swing (${fmtUsd(fSw)}) αλλά χωρίς στήριξη Spot (${fmtUsd(sSw)}). Πρόσεξε το ρίσκο απόρριψης/LH.`;
+  } else if (m5Snap.isAbsorption && (swingMap.posInCorridor <= 0.35 || swingMap.posInCorridor >= 0.65 || currentPrice <= struct.demandTop)) {
+    code = 'ABSORPTION_WATCH';
+    title = 'ΣΥΜΒΟΥΛΟΣ · ΑΠΟΡΡΟΦΗΣΗ ΣΕ ΚΡΙΣΙΜΟ ΣΗΜΕΙΟ';
+    msg = `Καταγράφηκε απορρόφηση στο 5m (${fmtUsd(m5Snap.fut)}) κοντά σε κρίσιμη ζώνη. Μεγάλη ροή χωρίς αναλογική κίνηση τιμής συχνά προηγείται στροφής ή απότομου ξεσπάσματος — περίμενε κλείσιμο επιβεβαίωσης.`;
+  } else if (swingMap.mapSignal === 'DROP_EXHAUSTION_ENTRY' && currentPrice < struct.softPivot) {
+    code = 'DROP_EASING_CHECK';
+    title = 'ΣΥΜΒΟΥΛΟΣ · ΦΡΕΝΑΡΙΣΜΑ ΠΤΩΣΗΣ';
+    msg = `Οι πωλητές μαλακώνουν κοντά στο ${swingMap.lowTrend} ($${fmtPrice(swingMap.lastLow)}), όμως η τιμή είναι ακόμα κάτω από το S-Pivot ($${fmtPrice(struct.softPivot)}) και το H-Pivot στα $${fmtPrice(struct.hardPivot)}. Έλεγχος επιβεβαίωσης αντί για βιασύνη.`;
+  } else if (hlData && Math.abs(hlData.annualizedPct) >= 25 && Math.abs(dF1h) >= f1hBurstTh) {
+    const dirSide = hlData.fundingHourly < 0 ? 'SHORTS' : 'LONGS';
+    code = `HL_SKEW_${dirSide}`;
+    title = `ΣΥΜΒΟΥΛΟΣ · ΠΙΕΣΗ ${dirSide} ΣΤΟ HL`;
+    msg = `Στο Hyperliquid το funding είναι έντονο (${hlData.annualizedPct.toFixed(1)}% ετησιοποιημένο · OI ${fmtUsd(hlData.oiUsd)}) ενώ η 1h ροή κινείται απότομα (${fmtUsd(dF1h)}). Υψηλή πιθανότητα νευρικής εκκαθάρισης/squeeze.`;
+  } else if (shadowInfo?.activeSweep && shadowInfo.activeSweep.cycles >= 3) {
+    code = 'SWEEP_DURATION_CHECK';
+    title = 'ΣΥΜΒΟΥΛΟΣ · ΔΙΑΡΚΕΙΑ SWEEP';
+    msg = `Το sweep (${shadowInfo.activeSweep.side}) στα $${fmtPrice(shadowInfo.activeSweep.extremePrice)} κρατάει ${shadowInfo.activeSweep.cycles} κύκλους. Αν δεν ανακτήσει γρήγορα, το sweep μπορεί να γυρίσει σε κανονικό break.`;
+  }
+
+  if (!code) return null;
+
+  const nowMs = Date.now();
+  const priceBucket = Math.max(currentPrice * 0.0008, 0.0001);
+  const signature = `${code}|${Math.round(currentPrice / priceBucket)}|${Math.round(diag.totalScore / 10)}`;
+  const elapsedMs = nowMs - state.lastAdvisorTs;
+
+  if (signature === state.lastAdvisorSignature && elapsedMs < 90000) {
+    return null;
+  }
+  if (elapsedMs < 25000) {
+    return null;
+  }
+
+  state.lastAdvisorSignature = signature;
+  state.lastAdvisorTs = nowMs;
+  return { code, title, msg };
+}
+
+function computeWeightedDiagnosis(struct, snapNow, m5Snap, swingAnchor, swingMap, rollingStats, currentPrice, shadowAdj = 0, sfAlign = null, sessionCtx = null, thresholds = null, wallInfo = null) {
   const sc = sessionCtx?.flowScale ?? 1;
   const f15 = snapNow['15m'].fut;
   const s15 = snapNow['15m'].spot;
@@ -2194,17 +2368,19 @@ function computeWeightedDiagnosis(struct, snapNow, m5Snap, swingAnchor, swingMap
   const sfAdj = sfAlign?.isLeverageTrap
     ? -14
     : (sfAlign?.code === 'SPOT_ABSORPTION' ? 12 : (sfAlign?.code === 'BOTH_BUYING' ? 8 : (sfAlign?.code === 'BOTH_SELLING' ? -8 : 0)));
+  const wallAdj = wallInfo?.wallScoreAdj ?? 0;
   const moveNorm = Math.max(6000000 * sc, Math.abs(fSw) * 0.9 + Math.abs(w5Fut) * 4);
   const flowComponent = ((w5Fut * 1.5 + w5Spot * 2.2 + fSw * 0.65 + sSw * 1.2 + f15 * 0.45 + s15 * 0.8) / moveNorm) * 70;
-  const mapScore = Math.max(-100, Math.min(100, flowComponent + swingMap.mapScoreBias + rollingBonus + shadowAdj + sfAdj));
+  const mapScore = Math.max(-100, Math.min(100, flowComponent + swingMap.mapScoreBias + rollingBonus + shadowAdj + sfAdj + wallAdj));
 
   const totalScore = Math.round(structScore * 0.35 + macroScore * 0.30 + mapScore * 0.35);
 
   const reasons = [
     `[${sessionCtx?.label || ''}] Φακός ${swingMap.windowBars}×15m (${swingMap.modeLabel}): ${swingMap.lowTrend} $${fmtPrice(swingMap.lastLow)} ↔ ${swingMap.highTrend} $${fmtPrice(swingMap.lastHigh)} (${Math.round(swingMap.posInCorridor * 100)}%)`,
     `Από ${swingAnchor.type === 'LOW' ? 'χαμηλό' : 'υψηλό'} $${fmtPrice(swingAnchor.price)}: Perp ${fmtUsd(fSw)} / Spot ${fmtUsd(sSw)} · ${sfAlign?.label || ''} · 5m: ${fmtUsd(m5Snap.fut)} [${m5Snap.qualityTag}] · ${rollingStats.label}`,
-    `Βάρη: Δομή 35% (${structScore > 0 ? '+' : ''}${structScore}) · 1h/4h 30% (${macroScore > 0 ? '+' : ''}${Math.round(macroScore)}) · Φακός+5m 35% (${mapScore > 0 ? '+' : ''}${Math.round(mapScore)})`
-  ];
+    wallInfo?.available ? `${wallInfo.wallSummaryTag}` : null,
+    `Βάρη: Δομή 35% (${structScore > 0 ? '+' : ''}${structScore}) · 1h/4h 30% (${macroScore > 0 ? '+' : ''}${Math.round(macroScore)}) · Φακός+5m+Walls 35% (${mapScore > 0 ? '+' : ''}${Math.round(mapScore)})`
+  ].filter(Boolean);
 
   return {
     totalScore,
@@ -2308,7 +2484,7 @@ async function fetchHyperliquidPain(coin) {
   }
 }
 
-function drawChart(klines, struct, swingMap = null, liqInfo = null) {
+function drawChart(klines, struct, swingMap = null, liqInfo = null, wallInfo = null) {
   const canvas = document.getElementById('radarCanvas');
   const rect = canvas.parentElement.getBoundingClientRect();
   const dpr = window.devicePixelRatio || 1;
@@ -2358,6 +2534,25 @@ function drawChart(klines, struct, swingMap = null, liqInfo = null) {
       ctx.lineTo(plotW, yOf(targetLiq));
       ctx.stroke();
     }
+  }
+
+  if (wallInfo?.strongestBid && wallInfo.strongestBid.price >= minP && wallInfo.strongestBid.price <= maxP) {
+    ctx.strokeStyle = 'rgba(16, 185, 129, 0.55)';
+    ctx.setLineDash([1, 3]);
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(0, yOf(wallInfo.strongestBid.price));
+    ctx.lineTo(plotW, yOf(wallInfo.strongestBid.price));
+    ctx.stroke();
+  }
+  if (wallInfo?.strongestAsk && wallInfo.strongestAsk.price >= minP && wallInfo.strongestAsk.price <= maxP) {
+    ctx.strokeStyle = 'rgba(248, 113, 113, 0.55)';
+    ctx.setLineDash([1, 3]);
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(0, yOf(wallInfo.strongestAsk.price));
+    ctx.lineTo(plotW, yOf(wallInfo.strongestAsk.price));
+    ctx.stroke();
   }
 
   if (swingMap) {
@@ -2433,6 +2628,12 @@ function drawChart(klines, struct, swingMap = null, liqInfo = null) {
     if (targetLiq && targetLiq >= minP && targetLiq <= maxP) {
       labels.push({ p: targetLiq, color: '#c084fc', tag: 'LIQ50' });
     }
+  }
+  if (wallInfo?.strongestBid && wallInfo.strongestBid.price >= minP && wallInfo.strongestBid.price <= maxP) {
+    labels.push({ p: wallInfo.strongestBid.price, color: '#10b981', tag: 'BWALL' });
+  }
+  if (wallInfo?.strongestAsk && wallInfo.strongestAsk.price >= minP && wallInfo.strongestAsk.price <= maxP) {
+    labels.push({ p: wallInfo.strongestAsk.price, color: '#fca5a5', tag: 'AWALL' });
   }
 
   const sortedLabels = labels
@@ -2521,11 +2722,12 @@ async function runCycle() {
       });
     }
 
-    const [bybitRes, okxRes, cbRes, derivFuel] = await Promise.all([
+    const [bybitRes, okxRes, cbRes, derivFuel, rawBookWalls] = await Promise.all([
       fetchBybitData(sym, anchorTs),
       fetchOkxData(sym, anchorTs),
       fetchCoinbaseSpotData(sym, anchorTs, sessionCtx),
-      fetchDerivativeFuel(sym, currentPrice)
+      fetchDerivativeFuel(sym, currentPrice),
+      fetchOrderBookWalls(sym, currentPrice, sessionCtx)
     ]);
 
     const liqInfo = estimateLiquidationClusters(nowTs, currentPrice, fut15, derivFuel, hlData);
@@ -2625,6 +2827,7 @@ async function runCycle() {
 
     recordCvdSample(nowTs, currentPrice, m5Snap, micro1m, snapNow, swingKey, estF15Rate, sfAlign.spotBuyPct, sfAlign.code);
     const rollingStats = computeRollingFlowStats(swingKey, sessionCtx, thresholds);
+    const wallInfo = analyzeAdaptiveOrderBookWalls(nowTs, rawBookWalls, currentPrice, m5Snap, rollingStats, sessionCtx, thresholds);
 
     venues.forEach(v => {
       state.perVenuePrev[v.code] = { ...v.snap, swingKey, ts: nowTs };
@@ -2720,7 +2923,7 @@ async function runCycle() {
       `${sessionCtx.label} · ${new Date().toLocaleTimeString('el-GR')} · [${activeCodes.join('+')}] · SpotBuy ${sfAlign.spotBuyPct.toFixed(1)}% · 5m ${fmtUsd(m5Snap.fut)}${resumeNote}`;
 
     const swingMap = analyzeAdaptiveSwingMap(
-      fut15, currentPrice, snapNow, m5Snap, deltaNow, hlData, rollingStats, swingPrecomp, sfAlign, sessionCtx, liqInfo, thresholds
+      fut15, currentPrice, snapNow, m5Snap, deltaNow, hlData, rollingStats, swingPrecomp, sfAlign, sessionCtx, liqInfo, thresholds, wallInfo
     );
     const shadowInfo = evaluateAlgoShadowMechanics(
       nowTs, fut15, currentPrice, struct, swingMap, m5Snap, rollingStats, hlData, sfAlign, sessionCtx, thresholds
@@ -2729,11 +2932,11 @@ async function runCycle() {
       fut15, currentPrice, snapNow, rollingStats, sfAlign, liqInfo, sessionCtx, thresholds
     );
     const macroMicroEntry = evaluateMacroMicroEntry(
-      currentPrice, struct, swingMap, snapNow, m5Snap, sfAlign, shadowInfo, liqInfo, rollingStats, thresholds
+      currentPrice, struct, swingMap, snapNow, m5Snap, sfAlign, shadowInfo, liqInfo, rollingStats, thresholds, wallInfo
     );
     renderMacroMicroBox(macroMicroEntry);
 
-    drawChart(fut15, struct, swingMap, liqInfo);
+    drawChart(fut15, struct, swingMap, liqInfo, wallInfo);
 
     document.getElementById('softPivotVal').textContent = `$${fmtPrice(struct.softPivot)}`;
     document.getElementById('hardPivotVal').textContent = `$${fmtPrice(struct.hardPivot)}`;
@@ -2741,8 +2944,9 @@ async function runCycle() {
     const prevLegTxt = state.prevSwingLeg
       ? ` · Προηγ. SWG: ${fmtUsd(state.prevSwingLeg.fut)}`
       : '';
+    const wallLineTxt = wallInfo?.available ? ` · ${wallInfo.wallSummaryTag}` : '';
     document.getElementById('sweepBreakVal').textContent =
-      `${macroLeg.shortTag} · ${shadowInfo.shadowTag} · ${liqInfo.magnetSummary}${prevLegTxt}`;
+      `${macroLeg.shortTag} · ${shadowInfo.shadowTag} · ${liqInfo.magnetSummary}${prevLegTxt}${wallLineTxt}`;
     document.getElementById('zoneStatus').textContent =
       `${sessionCtx.label} · 5m ${fmtUsd(m5Snap.fut)} [${m5Snap.qualityTag}] · W:${swingMap.windowBars} · $${fmtPrice(swingMap.lastLow)} (${swingMap.lowTrend}) ↔ $${fmtPrice(swingMap.lastHigh)} (${swingMap.highTrend})`;
     document.getElementById('zoneLegend').innerHTML = `
@@ -2766,7 +2970,7 @@ async function runCycle() {
       `${cap.ratio} : 1 (${cap.bullShare.toFixed(0)}% Υπέρ / ${(100 - cap.bullShare).toFixed(0)}% Κατά) · ${cap.activeTfLabel}`;
 
     const diag = computeWeightedDiagnosis(
-      struct, snapNow, m5Snap, swingAnchor, swingMap, rollingStats, currentPrice, shadowInfo.scoreAdj, sfAlign, sessionCtx, thresholds
+      struct, snapNow, m5Snap, swingAnchor, swingMap, rollingStats, currentPrice, shadowInfo.scoreAdj, sfAlign, sessionCtx, thresholds, wallInfo
     );
     const f1h = snapNow['1h'].fut;
     const s1h = snapNow['1h'].spot;
@@ -2826,7 +3030,8 @@ async function runCycle() {
       sessionCtx,
       liqInfo,
       macroLeg,
-      thresholds
+      thresholds,
+      wallInfo
     });
 
     if (advisorNote) {
@@ -2841,7 +3046,10 @@ async function runCycle() {
       `S-Pivot $${fmtPrice(struct.softPivot)} · H-Pivot $${fmtPrice(struct.hardPivot)}`;
 
     const priceBucket = Math.max(currentPrice * 0.0008, 0.0001);
-    const signature = `${sessionCtx.code}|${regime}|${macroMicroEntry.verdict}|${sfAlign.code}|${shadowInfo.shadowTag}|${swingMap.windowBars}|${Math.round(currentPrice / priceBucket)}|${Math.round(diag.totalScore / 10)}|${macroLeg.status}|${advisorNote?.code || ''}`;
+    const wallSig = wallInfo?.available
+      ? `${wallInfo.nearestBid?.status || ''}_${wallInfo.nearestAsk?.status || ''}`
+      : 'NW';
+    const signature = `${sessionCtx.code}|${regime}|${macroMicroEntry.verdict}|${sfAlign.code}|${shadowInfo.shadowTag}|${wallSig}|${swingMap.windowBars}|${Math.round(currentPrice / priceBucket)}|${Math.round(diag.totalScore / 10)}|${macroLeg.status}|${advisorNote?.code || ''}`;
     if (signature !== state.lastSummarySignature) {
       state.lastSummarySignature = signature;
       const card = document.getElementById('summaryCard');
@@ -2911,7 +3119,7 @@ window.addEventListener('resize', () => {
       pre,
       null
     );
-    drawChart(state.klines15m, s, sm, null);
+    drawChart(state.klines15m, s, sm, null, null);
   }
 });
 
