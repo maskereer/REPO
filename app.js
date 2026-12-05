@@ -9,6 +9,7 @@ const state = {
   prevPrice: null,
   klines15m: [],
   klines1mCache: { fut: null, spot: null, fetchedAt: 0, sym: '' },
+  macroLiqCache: { data: null, fetchedAt: 0 },
   prevCvdSnap: null,
   perVenuePrev: {}, // { BN: snap, BB: snap, OKX: snap, CB: snap }
   prevOiTotal: null,
@@ -712,7 +713,7 @@ function analyze1mMicroStructure(fut1m, spot1m, currentPrice) {
   };
 }
 
-function evaluateMacroMicroEntry(currentPrice, struct, swingMap, snapNow, m5Snap, sfAlign, shadowInfo, liqInfo, rollingStats, thresholds, wallInfo = null) {
+function evaluateMacroMicroEntry(currentPrice, struct, swingMap, snapNow, m5Snap, sfAlign, shadowInfo, liqInfo, rollingStats, thresholds, wallInfo = null, macroLiq = null) {
   const f15 = snapNow['15m']?.fut ?? 0;
   const s15 = snapNow['15m']?.spot ?? 0;
   const f1h = snapNow['1h']?.fut ?? 0;
@@ -767,6 +768,10 @@ function evaluateMacroMicroEntry(currentPrice, struct, swingMap, snapNow, m5Snap
   } else if (s1h < -f15Th && f1h < 0) {
     macroDir = -1;
     macroTruth = 'MACRO (1h): ΠΙΕΣΗ ΠΡΟΣΦΟΡΑΣ';
+  }
+
+  if (macroLiq?.shortTag) {
+    macroTruth = `${macroTruth} · ${macroLiq.shortTag}`;
   }
 
   const posPct = Math.round(swingMap.posInCorridor * 100);
@@ -862,7 +867,8 @@ function evaluateMacroMicroEntry(currentPrice, struct, swingMap, snapNow, m5Snap
   let planText = '';
   let invalidationText = `Άκυρο αν κλείσει καθαρά εκτός δομής ($${fmtPrice(struct.hardPivot)} / $${fmtPrice(swingMap.lastHigh)}) χωρίς επιστροφή.`;
 
-  const minActionableScore = 58;
+  const macroLiqAdj = macroLiq?.longPenalty ?? 0;
+  const minActionableScore = Math.max(54, Math.min(68, 58 + macroLiqAdj));
 
   if (longScore >= minActionableScore && longScore >= shortScore) {
     const stopLong = Math.min(swingMap.lastLow, struct.hardPivot) * (1 - thresholds.sweepTolPct * 1.4);
@@ -882,7 +888,7 @@ function evaluateMacroMicroEntry(currentPrice, struct, swingMap, snapNow, m5Snap
       planText = `LONG Mean-Reversion (${m5Snap.qualityTag}, 5m ${fmtUsd(m5Snap.fut)}${wallNote}). Στόχος $${fmtPrice(effectiveTargetUp)} (+${upRewardPct.toFixed(2)}%, R:R ${rrRatio.toFixed(2)}).`;
       invalidationText = `Ακύρωση LONG αν σπάσει και μείνει κάτω από $${fmtPrice(stopLong)} (-${riskPct.toFixed(2)}%) χωρίς άμεση ανάκτηση.`;
     }
-  } else if (shortScore >= minActionableScore && shortScore > longScore) {
+  } else if (shortScore >= 58 && shortScore > longScore) {
     const stopShort = Math.max(swingMap.lastHigh, struct.supplyBottom) * (1 + thresholds.sweepTolPct * 1.4);
     const riskPct = Math.max(0.05, ((stopShort - currentPrice) / Math.max(currentPrice, 1)) * 100);
     const rrRatio = downRewardPct / riskPct;
@@ -2242,7 +2248,7 @@ function analyzeAdaptiveSwingMap(klines15m, currentPrice, snapNow, m5Snap, delta
 
 // Autonomous background critic: flags blind spots, contradictions, rolling exhaustion, or traps
 function evaluateAutonomousAdvisor(ctx) {
-  const { currentPrice, struct, swingMap, diag, snapNow, m5Snap, deltaNow, hlData, rollingStats, prevSwingLeg, shadowInfo, sfAlign, sessionCtx, liqInfo, macroLeg, thresholds, wallInfo } = ctx;
+  const { currentPrice, struct, swingMap, diag, snapNow, m5Snap, deltaNow, hlData, rollingStats, prevSwingLeg, shadowInfo, sfAlign, sessionCtx, liqInfo, macroLeg, thresholds, wallInfo, macroLiq } = ctx;
   const sc = sessionCtx?.flowScale ?? 1;
   const fSw = snapNow['SWING'].fut;
   const sSw = snapNow['SWING'].spot;
@@ -2258,7 +2264,11 @@ function evaluateAutonomousAdvisor(ctx) {
   let title = '';
   let msg = '';
 
-  if (wallInfo?.nearestBid && wallInfo.nearestBid.status === 'EATING' && Math.abs(wallInfo.nearestBid.distPct) / 100 <= (thresholds?.nearZonePct ?? 0.0035) * 1.4) {
+  if (macroLiq?.regime === 'FIAT_OUTFLOW_BURN' && diag.totalScore >= 20 && swingMap.posInCorridor >= 0.65) {
+    code = 'MACRO_STABLE_DRAIN';
+    title = 'ΣΥΜΒΟΥΛΟΣ · ΕΚΡΟΗ ΚΕΦΑΛΑΙΩΝ STABLECOINS';
+    msg = `${macroLiq.label}. Το ράλι γίνεται ενώ αποσύρεται ρευστότητα εκτός crypto — προσοχή σε παγίδα ρευστότητας.`;
+  } else if (wallInfo?.nearestBid && wallInfo.nearestBid.status === 'EATING' && Math.abs(wallInfo.nearestBid.distPct) / 100 <= (thresholds?.nearZonePct ?? 0.0035) * 1.4) {
     code = 'BID_WALL_EATING';
     title = 'ΣΥΜΒΟΥΛΟΣ · ΤΡΩΓΕΤΑΙ BID ΤΟΙΧΟΣ';
     msg = `Ο τοίχος στήριξης στα $${fmtPrice(wallInfo.nearestBid.price)} (${fmtUsd(wallInfo.nearestBid.usd)}) μειώνεται γρήγορα (${Math.round((wallInfo.nearestBid.changeRatio || 0) * 100)}%). Μην βασίζεσαι σε αυτόν χωρίς επιβεβαίωση απορρόφησης.`;
@@ -2481,6 +2491,97 @@ async function fetchHyperliquidPain(coin) {
     return { fundingHourly, annualizedPct, oiUsd };
   } catch (e) {
     return null;
+  }
+}
+
+// --- 5. Macro Liquidity & Stablecoin Treasury Flows (DeFiLlama, 15m Cache) ---
+async function fetchMacroLiquidityContext(nowTs = Date.now()) {
+  const CACHE_TTL_MS = 15 * 60 * 1000;
+  if (state.macroLiqCache?.data && (nowTs - state.macroLiqCache.fetchedAt) < CACHE_TTL_MS) {
+    return state.macroLiqCache.data;
+  }
+
+  try {
+    const res = await fetch('https://stablecoins.llama.fi/stablecoins?includePrices=false');
+    if (!res.ok) return state.macroLiqCache?.data || null;
+    const json = await res.json();
+    const assets = Array.isArray(json?.peggedAssets) ? json.peggedAssets : [];
+    if (!assets.length) return state.macroLiqCache?.data || null;
+
+    let totalNow = 0;
+    let total1d = 0;
+    let total7d = 0;
+    let total30d = 0;
+
+    let usdtNow = 0;
+    let usdt7d = 0;
+    let usdcNow = 0;
+    let usdc7d = 0;
+
+    for (const a of assets) {
+      const cur = Number(a?.circulating?.peggedUSD) || 0;
+      const p1d = Number(a?.circulatingPrevDay?.peggedUSD) || cur;
+      const p7d = Number(a?.circulatingPrevWeek?.peggedUSD) || cur;
+      const p30d = Number(a?.circulatingPrevMonth?.peggedUSD) || cur;
+
+      totalNow += cur;
+      total1d += p1d;
+      total7d += p7d;
+      total30d += p30d;
+
+      const sym = String(a?.symbol || '').toUpperCase();
+      if (sym === 'USDT') {
+        usdtNow = cur;
+        usdt7d = p7d;
+      } else if (sym === 'USDC') {
+        usdcNow = cur;
+        usdc7d = p7d;
+      }
+    }
+
+    const d1Usd = totalNow - total1d;
+    const d7Usd = totalNow - total7d;
+    const d30Usd = totalNow - total30d;
+    const d7Pct = total7d > 0 ? (d7Usd / total7d) * 100 : 0;
+    const d30Pct = total30d > 0 ? (d30Usd / total30d) * 100 : 0;
+    const usdt7dUsd = usdtNow - usdt7d;
+    const usdc7dUsd = usdcNow - usdc7d;
+
+    let regime = 'STABLE_SIDELINES';
+    let label = `Stables ${fmtUsd(totalNow)} (7d ${fmtUsd(d7Usd)} · USDT ${fmtUsd(usdt7dUsd)})`;
+    let longPenalty = 0;
+
+    if (d7Pct <= -0.60 || d30Pct <= -1.50) {
+      regime = 'FIAT_OUTFLOW_BURN';
+      label = `Εκροή/Burn Stables (7d ${fmtUsd(d7Usd)} / ${d7Pct.toFixed(2)}%)`;
+      longPenalty = 6;
+    } else if (d7Pct >= 0.60 || d1Usd >= 400000000) {
+      regime = 'FIAT_INFLOW_MINT';
+      label = `Εισροή/Mint Stables (7d ${fmtUsd(d7Usd)} / +${d7Pct.toFixed(2)}%)`;
+      longPenalty = -4;
+    }
+
+    const parsed = {
+      totalNow,
+      d1Usd,
+      d7Usd,
+      d30Usd,
+      d7Pct,
+      d30Pct,
+      usdtNow,
+      usdt7dUsd,
+      usdcNow,
+      usdc7dUsd,
+      regime,
+      label,
+      longPenalty,
+      shortTag: `Stables 7d: ${fmtUsd(d7Usd)} (${d7Pct >= 0 ? '+' : ''}${d7Pct.toFixed(2)}%) | USDT 7d: ${fmtUsd(usdt7dUsd)}`
+    };
+
+    state.macroLiqCache = { data: parsed, fetchedAt: nowTs };
+    return parsed;
+  } catch (e) {
+    return state.macroLiqCache?.data || null;
   }
 }
 
@@ -2722,12 +2823,13 @@ async function runCycle() {
       });
     }
 
-    const [bybitRes, okxRes, cbRes, derivFuel, rawBookWalls] = await Promise.all([
+    const [bybitRes, okxRes, cbRes, derivFuel, rawBookWalls, macroLiq] = await Promise.all([
       fetchBybitData(sym, anchorTs),
       fetchOkxData(sym, anchorTs),
       fetchCoinbaseSpotData(sym, anchorTs, sessionCtx),
       fetchDerivativeFuel(sym, currentPrice),
-      fetchOrderBookWalls(sym, currentPrice, sessionCtx)
+      fetchOrderBookWalls(sym, currentPrice, sessionCtx),
+      fetchMacroLiquidityContext(nowTs)
     ]);
 
     const liqInfo = estimateLiquidationClusters(nowTs, currentPrice, fut15, derivFuel, hlData);
@@ -2932,7 +3034,7 @@ async function runCycle() {
       fut15, currentPrice, snapNow, rollingStats, sfAlign, liqInfo, sessionCtx, thresholds
     );
     const macroMicroEntry = evaluateMacroMicroEntry(
-      currentPrice, struct, swingMap, snapNow, m5Snap, sfAlign, shadowInfo, liqInfo, rollingStats, thresholds, wallInfo
+      currentPrice, struct, swingMap, snapNow, m5Snap, sfAlign, shadowInfo, liqInfo, rollingStats, thresholds, wallInfo, macroLiq
     );
     renderMacroMicroBox(macroMicroEntry);
 
@@ -2962,7 +3064,9 @@ async function runCycle() {
     const cap = computeAdaptiveCapitalRatio(
       snapNow, state.prevCvdSnap, totalVol1h, totalVol4h, hlData, activeCodes, sessionCtx, liqInfo
     );
-    document.getElementById('hlPainText').textContent = cap.hlPain;
+    document.getElementById('hlPainText').textContent = macroLiq
+      ? `${cap.hlPain} · ${macroLiq.shortTag}`
+      : cap.hlPain;
     document.getElementById('bullCapVal').textContent = fmtUsd(cap.bullCap);
     document.getElementById('bearCapVal').textContent = fmtUsd(cap.bearCap);
     document.getElementById('capRatioFill').style.width = `${cap.bullShare.toFixed(1)}%`;
@@ -3031,7 +3135,8 @@ async function runCycle() {
       liqInfo,
       macroLeg,
       thresholds,
-      wallInfo
+      wallInfo,
+      macroLiq
     });
 
     if (advisorNote) {
@@ -3049,7 +3154,8 @@ async function runCycle() {
     const wallSig = wallInfo?.available
       ? `${wallInfo.nearestBid?.status || ''}_${wallInfo.nearestAsk?.status || ''}`
       : 'NW';
-    const signature = `${sessionCtx.code}|${regime}|${macroMicroEntry.verdict}|${sfAlign.code}|${shadowInfo.shadowTag}|${wallSig}|${swingMap.windowBars}|${Math.round(currentPrice / priceBucket)}|${Math.round(diag.totalScore / 10)}|${macroLeg.status}|${advisorNote?.code || ''}`;
+    const macroSig = macroLiq?.regime || 'NONE';
+    const signature = `${sessionCtx.code}|${regime}|${macroMicroEntry.verdict}|${sfAlign.code}|${shadowInfo.shadowTag}|${wallSig}|${macroSig}|${swingMap.windowBars}|${Math.round(currentPrice / priceBucket)}|${Math.round(diag.totalScore / 10)}|${macroLeg.status}|${advisorNote?.code || ''}`;
     if (signature !== state.lastSummarySignature) {
       state.lastSummarySignature = signature;
       const card = document.getElementById('summaryCard');
