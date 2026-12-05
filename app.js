@@ -3064,9 +3064,22 @@ async function runCycle() {
     const cap = computeAdaptiveCapitalRatio(
       snapNow, state.prevCvdSnap, totalVol1h, totalVol4h, hlData, activeCodes, sessionCtx, liqInfo
     );
-    document.getElementById('hlPainText').textContent = macroLiq
+        document.getElementById('hlPainText').textContent = macroLiq
       ? `${cap.hlPain} · ${macroLiq.shortTag}`
       : cap.hlPain;
+
+    const macroBadgeEl = document.getElementById('macroLiqBadge');
+    const macroTextEl = document.getElementById('macroLiqText');
+    if (macroLiq && macroBadgeEl && macroTextEl) {
+    const sign7d = macroLiq.d7Pct >= 0 ? '+' : '';
+    const sign30d = macroLiq.d30Pct >= 0 ? '+' : '';
+    macroBadgeEl.textContent = `Stables 7d: ${fmtUsd(macroLiq.d7Usd)} (${sign7d}${macroLiq.d7Pct.toFixed(1)}%)`;
+    macroBadgeEl.className = `mono-badge ${macroLiq.regime === 'FIAT_OUTFLOW_BURN' ? 'neg' : (macroLiq.regime === 'FIAT_INFLOW_MINT' ? 'pos' : '')}`;
+
+    const cls = macroLiq.regime === 'FIAT_OUTFLOW_BURN' ? 'neg' : (macroLiq.regime === 'FIAT_INFLOW_MINT' ? 'pos' : 'warn-txt');
+    macroTextEl.className = `metric-val ${cls}`;
+    macroTextEl.textContent = `Total ${fmtUsd(macroLiq.totalNow)} · 30d ${sign30d}${macroLiq.d30Pct.toFixed(1)}% · USDT 7d ${fmtUsd(macroLiq.usdt7dUsd)} · USDC 7d ${fmtUsd(macroLiq.usdc7dUsd)}`;
+    
     document.getElementById('bullCapVal').textContent = fmtUsd(cap.bullCap);
     document.getElementById('bearCapVal').textContent = fmtUsd(cap.bearCap);
     document.getElementById('capRatioFill').style.width = `${cap.bullShare.toFixed(1)}%`;
