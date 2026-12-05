@@ -88,8 +88,11 @@
     <!-- HYPERLIQUID PAIN & CAPITAL SUMMARY ($) -->
     <div class="card">
       <div class="card-title">
-        <span>Capital Ratio ($) & Hyperliquid Pain</span>
-        <span id="hlFundingBadge" class="mono-badge">HL Funding: --</span>
+        <span>Capital Ratio ($) & Macro Liquidity</span>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <span id="macroLiqBadge" class="mono-badge">Stables: --</span>
+          <span id="hlFundingBadge" class="mono-badge">HL Funding: --</span>
+        </div>
       </div>
       <div class="metric-row">
         <span>Κεφάλαια Υπέρ ($ Bullish Flow/OI):</span>
@@ -105,6 +108,10 @@
       <div class="metric-row">
         <span>Capital Ratio ($ Υπέρ vs $ Κατά):</span>
         <span id="capRatioText" class="metric-val">--</span>
+      </div>
+      <div class="metric-row">
+        <span>Macro Stables / Treasury (Mint/Burn):</span>
+        <span id="macroLiqText" class="metric-val">--</span>
       </div>
       <div class="metric-row">
         <span>Hyperliquid Pain (Ποιος Πληρώνει):</span>
